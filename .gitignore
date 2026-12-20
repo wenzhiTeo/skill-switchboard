@@ -1,0 +1,26 @@
+# --- Runtime data written by the tool into its own folder (contains real skills, may contain secrets) ---
+.backups/
+skill_manager_config.json
+skill_manager_config.json.tmp
+
+# --- Legacy v1 local config (personal project list / categories) ---
+skill_projects.json
+skill_categories.json
+
+# --- Personal working notes ---
+skill-cleanup-plan.md
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# --- OS / editors ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# --- Local Claude Code session settings ---
+.claude/

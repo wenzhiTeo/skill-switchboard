@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Skill Switchboard — CodeBuddy · Claude Code · Antigravity</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">S</div>
+        <div>
+          <h1>Skill Switchboard</h1>
+          <p class="brand-sub" id="brand-sub">1-Click Skill Control across CodeBuddy · Claude Code · Antigravity</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn" id="lang-en" onclick="setLang('en')">EN</button>
+          <button class="lang-btn" id="lang-zh" onclick="setLang('zh')">中文</button>
+        </div>
+        <button class="btn btn-primary" id="btn-consolidate" onclick="openConsolidateModal('all')">
+          <span data-i18n="btnConsolidate">Consolidate to Hub</span>
+          <span class="btn-badge hidden" id="consolidate-badge">0</span>
+        </button>
+        <button class="btn btn-secondary" id="btn-recover" onclick="openRecoverModal()" data-i18n="btnRecover">Detach / Restore</button>
+        <button class="btn btn-ghost" id="btn-settings" onclick="openSettingsModal()" data-i18n="btnSettings">⚙ Settings</button>
+        <button class="btn btn-ghost" id="btn-refresh" onclick="refreshAll()" data-i18n="btnRefresh">↻ Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. Plain-Language Action Inbox (hidden automatically when 0 pending items) -->
+    <section id="inbox-section" class="inbox-section hidden"></section>
+
+    <!-- 2. Scope Switcher Pills + Instant Search -->
+    <section class="scope-bar-wrap">
+      <div id="scope-pills" class="scope-pills"></div>
+      <div class="scope-filters">
+        <input id="skill-search" type="search" class="search-input" placeholder="Search skill name or description..." oninput="renderMainBoard()">
+        <select id="agent-filter" class="filter-select" onchange="renderMainBoard()"></select>
+      </div>
+    </section>
+
+    <!-- 3. Main 3-Agent Switchboard (+ Worktree Experimental section for Repo scopes) -->
+    <section id="board-section"></section>
+  </main>
+
+  <!-- Preview / Confirm Action Modal -->
+  <div class="modal-overlay" id="action-modal" style="z-index:110">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="action-modal-title">Preview</h2>
+          <p id="action-modal-sub" class="modal-sub"></p>
+        </div>
+        <button class="modal-close" onclick="closeModal('action-modal')">&times;</button>
+      </div>
+      <div class="modal-body" id="action-modal-body"></div>
+      <div class="modal-footer" id="action-modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Escape-Hatch: Detach (Materialize) & Backup Restore Modal -->
+  <div class="modal-overlay" id="recover-modal" style="z-index:115">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2 id="recover-modal-title">Detach Symlinks &amp; Backup Recovery</h2>
+          <p id="recover-modal-sub" class="modal-sub"></p>
+        </div>
+        <button class="modal-close" onclick="closeModal('recover-modal')">&times;</button>
+      </div>
+      <div class="modal-body" id="recover-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-overlay" id="settings-modal" style="z-index:115">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="settings-modal-title">Settings</h2>
+          <p id="settings-modal-sub" class="modal-sub"></p>
+        </div>
+        <button class="modal-close" onclick="closeModal('settings-modal')">&times;</button>
+      </div>
+      <div class="modal-body" id="settings-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Skill Content Viewer Modal -->
+  <div class="modal-overlay" id="view-modal" style="z-index:130">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2 id="view-modal-title">Skill Content</h2>
+          <p id="view-modal-sub" class="modal-sub"></p>
+        </div>
+        <button class="modal-close" onclick="closeModal('view-modal')">&times;</button>
+      </div>
+      <div class="modal-body" id="view-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Side-by-Side Diff Modal -->
+  <div class="modal-overlay" id="diff-modal" style="z-index:140">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2 id="diff-modal-title">Skill Diff</h2>
+          <p id="diff-modal-sub" class="modal-sub"></p>
+        </div>
+        <button class="modal-close" onclick="closeModal('diff-modal')">&times;</button>
+      </div>
+      <div class="modal-body" id="diff-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/i18n.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
