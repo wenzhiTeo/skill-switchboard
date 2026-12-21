@@ -97,6 +97,11 @@ const I18N = {
     consolidateSub: 'Step 1 automatically creates a full physical backup bundle + standalone restore_here.py before moving/linking anything.',
     consolidateAlreadyClean: '🎉 Everything is already consolidated in Central Hub (~/.skills)!',
     btnConfirmConsolidate: 'Backup & Consolidate ({n} actions)',
+    consolidateConflictsHead: '{n} skill(s) have copies with different content. Choose which version goes into the Hub; the other copies will be linked to it.',
+    conflictTitle: 'Choose a version to keep',
+    conflictSub: "'{skill}' has {n} different versions. Modification times are not reliable (git checkout and clone reset them), so pick the one to keep. The others are replaced by it; an undo snapshot is taken first.",
+    conflictNewestHint: 'newest by modification time',
+    conflictKeepBtn: 'Keep this version',
     toastConsolidated: 'Consolidated to Hub! Backup bundle: {id}',
 
     recoverTitle: 'Escape Hatch: Detach Symlinks & Project-Level Restore',
@@ -262,6 +267,11 @@ const I18N = {
     consolidateSub: '第 1 步会自动生成全量物理备份包及独立复原脚本 restore_here.py，随后统一归档并建立软链 / skills.json 挂载。',
     consolidateAlreadyClean: '🎉 所有技能均已规范集中在中心库 (~/.skills)！',
     btnConfirmConsolidate: '全量备份并集中整理 ({n} 项)',
+    consolidateConflictsHead: '{n} 个技能的副本内容不一致。请选择放入 Hub 的版本，其余副本会改为链接到它。',
+    conflictTitle: '选择要保留的版本',
+    conflictSub: '「{skill}」有 {n} 个不同版本。修改时间并不可靠（git checkout、clone 都会重置它），请选择要保留的版本。其余副本会被它替换，操作前会自动创建可撤销的快照。',
+    conflictNewestHint: '按修改时间最新',
+    conflictKeepBtn: '保留此版本',
     toastConsolidated: '集中整理完成！全量备份包: {id}',
 
     recoverTitle: '兜底逃生舱：脱离软链 & 项目级备份复原',

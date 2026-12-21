@@ -535,3 +535,13 @@ code, .mono { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12p
 .toast.err { background: #991b1b; }
 .empty-state { text-align: center; padding: 34px 20px; color: var(--muted); }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+
+/* Version conflict picker */
+.variant-list { display: flex; flex-direction: column; gap: 6px; }
+.variant-opt { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--border, #e5e7eb); border-radius: 8px; cursor: pointer; }
+.variant-opt input { margin-top: 3px; }
+.variant-opt .skill-meta { word-break: break-all; }
+.conflict-block { margin-bottom: 16px; }
+.conflict-head { font-weight: 600; margin-bottom: 10px; }
+.conflict-item { margin-bottom: 14px; }
+.conflict-skill { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }

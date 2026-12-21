@@ -276,8 +276,30 @@ class SwitchboardV3Test(unittest.TestCase):
         plan_before = consolidate_to_hub(self.store, scope="all", dry_run=True)
         self.assertGreater(plan_before["actionable_count"], 0)
 
-        exec_res = consolidate_to_hub(self.store, scope="all", dry_run=False)
+        # Main's CodeBuddy copy ("# API Create Shared\n") differs from the Claude / wt1 copies, so the
+        # plan must ask instead of picking by mtime. Identical copies with jittered mtimes are one variant.
+        conflict = next(op for op in plan_before["results"] if op["action"] == "conflict")
+        self.assertEqual((conflict["scope"], conflict["skill"]), ("svc", "api-create"))
+        self.assertEqual(len(conflict["variants"]), 2)
+        longer = next(v for v in conflict["variants"] if "svc:claude" in v["locations"])
+        self.assertIn("svc-wt1:codebuddy", longer["locations"])
+
+        # Applying without a choice leaves the conflicted skill alone.
+        skipped = consolidate_to_hub(self.store, scope="svc", dry_run=False)
+        self.assertEqual(skipped["skipped_count"], 1)
+        self.assertEqual(
+            (self.repo / ".codebuddy" / "skills" / "api-create" / "SKILL.md").read_text(), "# API Create Shared\n"
+        )
+        self.assertFalse((self.repo / ".codebuddy" / "skills" / "api-create").is_symlink())
+
+        exec_res = consolidate_to_hub(
+            self.store, scope="all", dry_run=False, choices={conflict["choice_key"]: longer["path"]}
+        )
         self.assertTrue(exec_res["ok"])
+        self.assertIn(
+            "Generates Gin endpoints.",
+            (self.repo / ".codebuddy" / "skills" / "api-create" / "SKILL.md").read_text(),
+        )
 
         # Immediately after consolidate, pending count MUST be 0, even after subsequent toggles!
         self.assertEqual(consolidate_to_hub(self.store, scope="all", dry_run=True)["actionable_count"], 0)
@@ -288,6 +310,85 @@ class SwitchboardV3Test(unittest.TestCase):
         toggle_agent_skill(self.store, scope="global", skill_norm="team-db-query", tool_id="gemini", enable=False)
         self.assertEqual(build_switchboard(self.store)["pending_consolidate_count"], 0)
         self.assertEqual(consolidate_to_hub(self.store, scope="all", dry_run=True)["actionable_count"], 0)
+
+    def _add_repo(self, path: Path, skill: str, content: str) -> None:
+        path.mkdir(parents=True)
+        _git(path, "init", "-b", "main")
+        (path / "README").write_text("x\n", encoding="utf-8")
+        _git(path, "add", ".")
+        _git(path, "commit", "-m", "init")
+        _write_skill(path / ".codebuddy" / "skills", skill, content)
+
+    def _set_cfg(self, **kw: object) -> None:
+        cfg = self.store.load()
+        cfg.update(kw)
+        self.store.save(cfg)
+
+    def test_06_same_named_repos_get_separate_hub_folders(self) -> None:
+        work = self.base / "work"
+        self._add_repo(work / "svc", "api-create", "# Other team's api-create\n")
+        self._set_cfg(scan_roots=[str(self.code), str(work)])
+
+        sb = build_switchboard(self.store)
+        scopes = {r["id"]: r for r in sb["repo_scopes"]}
+        self.assertIn("svc", scopes)
+        self.assertIn("svc-2", scopes)
+        # The repo found first (first scan root) keeps the plain name.
+        self.assertEqual(Path(scopes["svc"]["main_path"]).resolve(), self.repo.resolve())
+        self.assertEqual(Path(scopes["svc-2"]["main_path"]).resolve(), (work / "svc").resolve())
+
+        self.assertTrue(toggle_agent_skill(self.store, "svc", "api-create", "claude", enable=True)["ok"])
+        self.assertTrue(toggle_agent_skill(self.store, "svc-2", "api-create", "claude", enable=True)["ok"])
+        self.assertEqual((self.hub / "repos" / "svc" / "api-create" / "SKILL.md").read_text(), "# API Create Shared\n")
+        self.assertEqual(
+            (self.hub / "repos" / "svc-2" / "api-create" / "SKILL.md").read_text(), "# Other team's api-create\n"
+        )
+
+    def test_07_nested_repos_found_up_to_scan_depth(self) -> None:
+        nested = self.code / "org" / "team" / "deep-svc"
+        self._add_repo(nested, "deep-skill", "# Deep\n")
+
+        self._set_cfg(scan_depth=1)
+        self.assertNotIn("deep-svc", {r["id"] for r in build_switchboard(self.store)["repo_scopes"]})
+
+        self._set_cfg(scan_depth=3)
+        scopes = {r["id"]: r for r in build_switchboard(self.store)["repo_scopes"]}
+        self.assertIn("deep-svc", scopes)
+        self.assertIn("svc", scopes)  # top-level repo unaffected
+        # A repo's own subfolders are not walked into as separate workspaces.
+        self.assertNotIn("skills", scopes)
+
+    def test_08_toggle_asks_when_copies_differ(self) -> None:
+        # No Hub copy yet, and Global CodeBuddy and Claude hold different content for `wiki-sync`:
+        # enabling it for Antigravity must not pick one by mtime.
+        _write_skill(self.g_cl, "wiki-sync", "---\ndescription: Sync wiki\n---\n# Wiki (Claude edit)\n", mtime=time.time() + 500)
+        res = toggle_agent_skill(self.store, "global", "wiki-sync", "gemini", enable=True)
+        self.assertIn("conflict", res)
+        self.assertFalse((self.hub / "global" / "wiki-sync").exists())
+        variants = res["conflict"]["variants"]
+        self.assertEqual(len(variants), 2)
+
+        # Choosing the older CodeBuddy copy wins even though Claude's mtime is newer.
+        cb = next(v for v in variants if "global:codebuddy" in v["locations"])
+        res = toggle_agent_skill(self.store, "global", "wiki-sync", "gemini", enable=True, source_path=cb["path"])
+        self.assertTrue(res["ok"])
+        self.assertIn("# Wiki\n", (self.hub / "global" / "wiki-sync" / "SKILL.md").read_text())
+
+        # Now the Hub holds the CodeBuddy version; switching Claude on would replace its differing copy -> ask.
+        res = toggle_agent_skill(self.store, "global", "wiki-sync", "claude", enable=True)
+        self.assertIn("conflict", res)
+        self.assertFalse((self.g_cl / "wiki-sync").is_symlink())
+        self.assertIn("Claude edit", (self.g_cl / "wiki-sync" / "SKILL.md").read_text())
+
+        # A path that is not one of the variants is not accepted as a choice.
+        res = toggle_agent_skill(self.store, "global", "wiki-sync", "claude", enable=True, source_path="/etc")
+        self.assertIn("conflict", res)
+
+        # Enabling an agent whose slot is empty just links it to the Hub copy, no question asked.
+        import shutil
+        shutil.rmtree(self.g_cl / "wiki-sync")
+        self.assertTrue(toggle_agent_skill(self.store, "global", "wiki-sync", "claude", enable=True)["ok"])
+        self.assertTrue((self.g_cl / "wiki-sync").is_symlink())
 
 
 if __name__ == "__main__":

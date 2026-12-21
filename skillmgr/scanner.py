@@ -487,6 +487,39 @@ def _make_workspace_id(path: Path, seen_ids: set[str], preferred: str | None = N
     return candidate
 
 
+# Folders never worth descending into while looking for repositories.
+_SCAN_SKIP_DIRS = {"node_modules", "vendor", "__pycache__", "venv", "site-packages"}
+
+
+def _walk_scan_root(root: Path, max_depth: int) -> list[tuple[int, Path]]:
+    """Directories under `root` up to `max_depth` levels deep, breadth-first, as (depth, path).
+
+    Does not descend into git checkouts (a repo's own subfolders are not separate workspaces),
+    `*.worktrees` folders (their worktrees are found through `git worktree list`), dot folders
+    or symlinked folders.
+    """
+    found: list[tuple[int, Path]] = []
+    frontier = [root]
+    for depth in range(1, max(1, max_depth) + 1):
+        next_frontier: list[Path] = []
+        for parent in frontier:
+            try:
+                children = sorted(
+                    (c for c in parent.iterdir() if c.is_dir() and not c.name.startswith(".")),
+                    key=lambda c: c.name.lower(),
+                )
+            except OSError:
+                continue
+            for child in children:
+                if child.name in _SCAN_SKIP_DIRS or child.name.endswith(".worktrees"):
+                    continue
+                found.append((depth, child))
+                if not child.is_symlink() and not (child / ".git").exists():
+                    next_frontier.append(child)
+        frontier = next_frontier
+    return found
+
+
 def _has_any_agent_dir(root: Path, tools: dict[str, dict[str, Any]]) -> bool:
     for t in tools.values():
         pdir = t.get("project_dir")
@@ -541,7 +574,37 @@ def scan_all(store: ConfigStore, include_content: bool = False) -> dict[str, Any
 
     # 2. Discover repos + worktrees from configured scan_roots
     discovered_raw: list[dict[str, Any]] = []
-    repo_groups_map: dict[str, str] = {}  # main_repo_real_path -> repo_group_name
+    # Repo group names double as Hub folder names (`~/.skills/repos/<name>`), so two different
+    # repositories must never share one. The first repo seen keeps its folder name; later repos
+    # with the same folder name get `-2`, `-3`, ... (scan order is stable: roots in config order,
+    # shallower folders first).
+    group_names: dict[str, str] = {}  # main repo real path -> unique group name
+    used_group_names: set[str] = set()
+
+    def group_name_for(main_repo: Path) -> str:
+        try:
+            key = str(main_repo.resolve())
+        except OSError:
+            key = str(main_repo)
+        if key not in group_names:
+            base = main_repo.name
+            name, i = base, 2
+            while name in used_group_names:
+                name = f"{base}-{i}"
+                i += 1
+            used_group_names.add(name)
+            group_names[key] = name
+        return group_names[key]
+
+    scan_depth = int(cfg.get("scan_depth") or 1)
+    root_dirs: list[tuple[int, int, Path]] = []  # (depth, root index, path)
+    for root_idx, root_str in enumerate(cfg.get("scan_roots", [])):
+        root_dir = Path(root_str).expanduser()
+        if root_dir.is_dir():
+            root_dirs.extend((depth, root_idx, d) for depth, d in _walk_scan_root(root_dir, scan_depth))
+    # Shallow folders across all roots first, so repos found before nesting was supported keep their names.
+    root_dirs.sort(key=lambda x: (x[0], x[1]))
+    candidate_dirs = [d for _, _, d in root_dirs]
 
     def register_candidate(
         entry_path: Path,
@@ -579,87 +642,72 @@ def scan_all(store: ConfigStore, include_content: bool = False) -> dict[str, Any
         })
 
     # Pass A: Main git repos + all their git-registered worktrees (including nested *.worktrees/*)
-    for root_str in cfg.get("scan_roots", []):
-        root_dir = Path(root_str).expanduser()
-        if not root_dir.is_dir():
-            continue
-        for entry in sorted(root_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not entry.is_dir() or entry.name.startswith("."):
+    for entry in candidate_dirs:
+        git_p = entry / ".git"
+        if git_p.is_dir():
+            wts = _parse_worktree_list(entry)
+
+            # Check if main repo OR any of its worktrees has any agent dir
+            wt_paths = [w["path"] for w in wts if w.get("path") and not w.get("bare")]
+            if not wt_paths:
+                wt_paths = [entry]
+            any_agent = any(_has_any_agent_dir(wp, all_tools) for wp in wt_paths)
+            if not any_agent and len(wt_paths) <= 1:
                 continue
-            git_p = entry / ".git"
-            if git_p.is_dir():
-                wts = _parse_worktree_list(entry)
-                repo_name = entry.name
-                repo_groups_map[str(entry.resolve())] = repo_name
+            repo_name = group_name_for(entry)
 
-                # Check if main repo OR any of its worktrees has any agent dir
-                wt_paths = [w["path"] for w in wts if w.get("path") and not w.get("bare")]
-                if not wt_paths:
-                    wt_paths = [entry]
-                any_agent = any(_has_any_agent_dir(wp, all_tools) for wp in wt_paths)
-                if not any_agent and len(wt_paths) <= 1:
-                    continue
-
-                if wts:
-                    for idx, wt in enumerate(wts):
-                        if wt.get("bare") or wt.get("prunable"):
-                            continue
-                        wpath: Path = wt["path"]
-                        if not wpath.exists():
-                            continue
-                        is_main = wpath.resolve() == entry.resolve() or idx == 0
-                        register_candidate(
-                            entry_path=wpath,
-                            ws_type="repo" if is_main else "worktree",
-                            repo_group=repo_name,
-                            is_main=is_main,
-                            branch=wt.get("branch"),
-                            source="auto",
-                        )
-                else:
-                    branch = (_run_git(entry, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None
+            if wts:
+                for idx, wt in enumerate(wts):
+                    if wt.get("bare") or wt.get("prunable"):
+                        continue
+                    wpath: Path = wt["path"]
+                    if not wpath.exists():
+                        continue
+                    is_main = wpath.resolve() == entry.resolve() or idx == 0
                     register_candidate(
-                        entry_path=entry,
-                        ws_type="repo",
+                        entry_path=wpath,
+                        ws_type="repo" if is_main else "worktree",
                         repo_group=repo_name,
-                        is_main=True,
-                        branch=branch,
+                        is_main=is_main,
+                        branch=wt.get("branch"),
                         source="auto",
                     )
-
-    # Pass B: Standalone directories or orphaned worktrees inside scan_roots not yet seen
-    for root_str in cfg.get("scan_roots", []):
-        root_dir = Path(root_str).expanduser()
-        if not root_dir.is_dir():
-            continue
-        for entry in sorted(root_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            if str(entry.resolve()) in seen_paths:
-                continue
-            if entry.name.endswith(".worktrees"):
-                continue
-            if _has_any_agent_dir(entry, all_tools):
-                is_wt = (entry / ".git").is_file()
-                repo_group = None
-                branch = None
-                if is_wt:
-                    try:
-                        raw_git = (entry / ".git").read_text(encoding="utf-8").strip()
-                        if "gitdir:" in raw_git and "/.git/worktrees/" in raw_git:
-                            main_git = raw_git.split("gitdir:")[1].strip().split("/.git/worktrees/")[0]
-                            repo_group = Path(main_git).name
-                    except OSError:
-                        pass
-                    branch = (_run_git(entry, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None
+            else:
+                branch = (_run_git(entry, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None
                 register_candidate(
                     entry_path=entry,
-                    ws_type="worktree" if is_wt else "project",
-                    repo_group=repo_group,
-                    is_main=not is_wt,
+                    ws_type="repo",
+                    repo_group=repo_name,
+                    is_main=True,
                     branch=branch,
                     source="auto",
                 )
+
+    # Pass B: Standalone directories or orphaned worktrees inside scan_roots not yet seen
+    for entry in candidate_dirs:
+        if str(entry.resolve()) in seen_paths:
+            continue
+        if _has_any_agent_dir(entry, all_tools):
+            is_wt = (entry / ".git").is_file()
+            repo_group = None
+            branch = None
+            if is_wt:
+                try:
+                    raw_git = (entry / ".git").read_text(encoding="utf-8").strip()
+                    if "gitdir:" in raw_git and "/.git/worktrees/" in raw_git:
+                        main_git = raw_git.split("gitdir:")[1].strip().split("/.git/worktrees/")[0]
+                        repo_group = group_name_for(Path(main_git))
+                except OSError:
+                    pass
+                branch = (_run_git(entry, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None
+            register_candidate(
+                entry_path=entry,
+                ws_type="worktree" if is_wt else "project",
+                repo_group=repo_group,
+                is_main=not is_wt,
+                branch=branch,
+                source="auto",
+            )
 
     # Pass C: Manually configured custom projects
     for cname, cdata in cfg.get("custom_projects", {}).items():
@@ -671,10 +719,11 @@ def scan_all(store: ConfigStore, include_content: bool = False) -> dict[str, Any
         is_git_repo = (cpath / ".git").is_dir()
         is_git_wt = (cpath / ".git").is_file()
         branch = (_run_git(cpath, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None if (is_git_repo or is_git_wt) else None
+        custom_group = group_name_for(cpath) if is_git_repo else None
         register_candidate(
             entry_path=cpath,
             ws_type="repo" if is_git_repo else ("worktree" if is_git_wt else "custom"),
-            repo_group=cpath.name if is_git_repo else None,
+            repo_group=custom_group,
             is_main=not is_git_wt,
             branch=branch,
             source="custom",
@@ -690,7 +739,7 @@ def scan_all(store: ConfigStore, include_content: bool = False) -> dict[str, Any
                 register_candidate(
                     entry_path=wpath,
                     ws_type="worktree",
-                    repo_group=cpath.name,
+                    repo_group=custom_group,
                     is_main=False,
                     branch=wt.get("branch"),
                     source="custom-wt",

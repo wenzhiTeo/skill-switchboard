@@ -204,7 +204,7 @@ def build_switchboard(store: ConfigStore) -> dict[str, Any]:
                         or (sinfo.get("via_manifest") and sinfo["resolved_path"] == hub_info["resolved_path"])
                     )
                 )
-                outdated = sinfo["md5"] != canonical_md5 and sinfo["mtime"] < newest["mtime"] - 1
+                outdated = sinfo["md5"] != canonical_md5
                 agent_cells[tid] = {
                     "state": "outdated" if outdated else "on",
                     "via": "manifest" if sinfo.get("via_manifest") else ("hub_link" if linked_to_hub else ("symlink" if sinfo["is_symlink"] else "local")),
@@ -313,7 +313,7 @@ def build_switchboard(store: ConfigStore) -> dict[str, Any]:
                             or (sinfo.get("via_manifest") and sinfo["resolved_path"] == hub_info["resolved_path"])
                         )
                     )
-                    outdated = sinfo["md5"] != canonical_md5 and sinfo["mtime"] < newest["mtime"] - 1
+                    outdated = sinfo["md5"] != canonical_md5
                     # Also check if all worktrees have this enabled skill!
                     missing_wts = []
                     newer_wts = []
@@ -461,10 +461,10 @@ def build_switchboard(store: ConfigStore) -> dict[str, Any]:
                     "severity": "amber",
                     "scope": "global",
                     "skill": grow["norm"],
-                    "title": f"Global '{grow['norm']}' has a newer version ({grow['latest_mtime_iso']})",
-                    "title_zh": f"Global 技能 '{grow['norm']}' 有更新版本 ({grow['latest_mtime_iso']})",
-                    "detail": f"Outdated in: {', '.join(outdated_tools)}. Click Update to align all enabled agents to the latest copy.",
-                    "detail_zh": f"{', '.join(outdated_tools)} 中仍是旧版，可一键对齐至最新版本。",
+                    "title": f"Global '{grow['norm']}' has copies with different content",
+                    "title_zh": f"Global 技能 '{grow['norm']}' 的副本内容不一致",
+                    "detail": f"Differs in: {', '.join(outdated_tools)}. Compare them, then choose which version every enabled agent should use.",
+                    "detail_zh": f"{', '.join(outdated_tools)} 中的内容与其他副本不同，可先对比，再选择所有 agent 统一使用的版本。",
                     "actions": [
                         {"type": "diff_skill", "skill": grow["norm"]},
                         {"type": "sync_global_latest", "skill": grow["norm"], "tools": outdated_tools},
@@ -612,11 +612,7 @@ def build_switchboard(store: ConfigStore) -> dict[str, Any]:
 # ─── Direct 1-Click Switchboard Mutations ─────────────────────────────
 
 
-def _ensure_skill_in_hub(
-    hub_skill_dir: Path,
-    source_dir: Path,
-    backup_paths: list[Path],
-) -> None:
+def _ensure_skill_in_hub(hub_skill_dir: Path, source_dir: Path) -> None:
     """Ensure `hub_skill_dir` has the latest real files copied from `source_dir`."""
     src_real = source_dir.resolve()
     if hub_skill_dir.exists():
@@ -626,50 +622,83 @@ def _ensure_skill_in_hub(
         src_info = read_skill_entry(src_real)
         if cur_info and src_info and not cur_info["broken"] and cur_info["md5"] == src_info["md5"]:
             return
-    backup_paths.append(hub_skill_dir)
     hub_skill_dir.parent.mkdir(parents=True, exist_ok=True)
     _safe_remove_entry(hub_skill_dir)
     shutil.copytree(src_real, hub_skill_dir, symlinks=False, ignore=_ignore_copy_patterns)
 
 
-def _find_best_source_for_skill(
-    scan: dict[str, Any],
-    hub_dir: Path,
-    skill_norm: str,
-    scope_ws_ids: list[str],
-    preferred_ws: str | None = None,
-    preferred_tool: str | None = None,
-) -> Path | None:
-    """Locate the best existing physical/resolved directory for `skill_norm`."""
-    ws_map = {w["id"]: w for w in scan["_raw_workspaces"]}
-    if preferred_ws and preferred_ws in ws_map:
-        pws = ws_map[preferred_ws]
-        t_order = [preferred_tool] if preferred_tool and preferred_tool in pws["tools"] else list(pws["tools"].keys())
-        for tid in t_order:
-            for s in pws["tools"][tid]["skills"].values():
-                if s["norm"] == skill_norm and not s["broken"]:
-                    return Path(s["resolved_path"])
-
-    candidates: list[tuple[float, Path]] = []
-    hub_cand = hub_dir / skill_norm
-    if hub_cand.is_dir():
-        hinfo = read_skill_entry(hub_cand)
-        if hinfo and not hinfo["broken"]:
-            candidates.append((hinfo["mtime"], hub_cand.resolve()))
-
-    for wid in scope_ws_ids:
-        ws = ws_map.get(wid)
-        if not ws:
-            continue
-        for slot in ws["tools"].values():
-            for s in slot["skills"].values():
-                if s["norm"] == skill_norm and not s["broken"]:
-                    candidates.append((s["mtime"], Path(s["resolved_path"])))
-
-    if not candidates:
+def _find_skill_in_workspace(scan: dict[str, Any], ws_id: str, skill_norm: str) -> Path | None:
+    """Resolved directory of `skill_norm` in workspace `ws_id` (first enabled tool that has it)."""
+    ws = next((w for w in scan["_raw_workspaces"] if w["id"] == ws_id), None)
+    if not ws:
         return None
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
+    for slot in ws["tools"].values():
+        for s in slot["skills"].values():
+            if s["norm"] == skill_norm and not s["broken"]:
+                return Path(s["resolved_path"])
+    return None
+
+
+def _skill_copies(
+    scan: dict[str, Any],
+    hub_skill_dir: Path,
+    skill_norm: str,
+    slots: list[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Non-broken copies of `skill_norm`: the Hub copy (if any) plus the copies in `slots` [(ws_id, tool_id)]."""
+    ws_map = {w["id"]: w for w in scan["_raw_workspaces"]}
+    copies: list[dict[str, Any]] = []
+    if hub_skill_dir.is_dir():
+        h = read_skill_entry(hub_skill_dir)
+        if h and not h["broken"]:
+            copies.append({"md5": h["md5"], "path": str(hub_skill_dir.resolve()), "mtime": h["mtime"],
+                           "mtime_iso": h["mtime_iso"], "location": "hub"})
+    for wid, tid in slots:
+        slot = ws_map.get(wid, {}).get("tools", {}).get(tid)
+        if not slot:
+            continue
+        for s in slot["skills"].values():
+            if s["norm"] == skill_norm and not s["broken"]:
+                copies.append({"md5": s["md5"], "path": s["resolved_path"], "mtime": s["mtime"],
+                               "mtime_iso": s["mtime_iso"], "location": f"{wid}:{tid}"})
+    return copies
+
+
+def _content_variants(copies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group copies by content (md5), newest first. The Hub copy, when present, names its group's path."""
+    by_md5: dict[str, dict[str, Any]] = {}
+    for c in copies:
+        v = by_md5.setdefault(c["md5"], {"md5": c["md5"], "path": c["path"], "mtime": c["mtime"],
+                                         "mtime_iso": c["mtime_iso"], "locations": []})
+        v["locations"].append(c["location"])
+        if c["mtime"] > v["mtime"]:
+            v["mtime"], v["mtime_iso"] = c["mtime"], c["mtime_iso"]
+    return sorted(by_md5.values(), key=lambda v: -v["mtime"])
+
+
+def _resolve_source(
+    scan: dict[str, Any],
+    hub_skill_dir: Path,
+    skill_norm: str,
+    slots: list[tuple[str, str]],
+    chosen_path: str | None = None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Decide which content of `skill_norm` the Hub should hold, looking at the Hub copy and `slots`.
+
+    Returns (source, None) when there is one answer, (None, conflict) when the copies differ and no
+    valid `chosen_path` says which one wins, and (None, None) when no copy exists. Modification
+    times are never used to decide: git checkout, clone and unzip all reset them.
+    """
+    variants = _content_variants(_skill_copies(scan, hub_skill_dir, skill_norm, slots))
+    if not variants:
+        return None, None
+    if chosen_path:
+        for v in variants:
+            if v["path"] == chosen_path:
+                return Path(v["path"]), None
+    elif len(variants) == 1:
+        return Path(variants[0]["path"]), None
+    return None, {"skill": skill_norm, "variants": variants}
 
 
 def _activate_agent_slot(
@@ -678,7 +707,6 @@ def _activate_agent_slot(
     hub_skill_dir: Path,
     skill_norm: str,
     use_manifest_for_global_agy: bool,
-    backup_paths: list[Path],
 ) -> str:
     """Enable `skill_norm` for one (workspace, tool) slot."""
     tid = tool_cfg["id"]
@@ -687,22 +715,18 @@ def _activate_agent_slot(
     # Global Antigravity -> clean `skills.json` `include_only` mount!
     if use_manifest_for_global_agy and ws["id"] == "global" and tool_cfg.get("global_manifest"):
         mf_path = Path(tool_cfg["global_manifest"]).expanduser()
-        backup_paths.append(mf_path)
         # Also remove any stale duplicate folder inside ~/.gemini/config/skills/<norm> so Hub is single truth
         direct_dir = Path(slot["path"]) / skill_norm
         if direct_dir.exists() or direct_dir.is_symlink():
-            backup_paths.append(direct_dir)
             _safe_remove_entry(direct_dir)
         _update_manifest_for_skill(mf_path, hub_skill_dir.parent, skill_norm, enable=True)
         return "mounted_skills_json"
 
     target_dir = Path(slot["path"]) / skill_norm
-    backup_paths.append(target_dir)
     # Clean any non-kebab duplicate variant in same slot
     for s in slot["skills"].values():
         if s["norm"] == skill_norm and s["name"] != skill_norm:
             vpath = Path(s["path"])
-            backup_paths.append(vpath)
             _safe_remove_entry(vpath)
 
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -727,7 +751,6 @@ def _deactivate_agent_slot(
     tool_cfg: dict[str, Any],
     hub_dir: Path,
     skill_norm: str,
-    backup_paths: list[Path],
 ) -> str:
     """Disable `skill_norm` on one (workspace, tool) slot without deleting Hub canonical copy."""
     tid = tool_cfg["id"]
@@ -736,14 +759,12 @@ def _deactivate_agent_slot(
     if ws["id"] == "global" and tool_cfg.get("global_manifest"):
         mf_path = Path(tool_cfg["global_manifest"]).expanduser()
         if mf_path.is_file():
-            backup_paths.append(mf_path)
             _update_manifest_for_skill(mf_path, hub_dir, skill_norm, enable=False)
 
     removed = False
     for s in slot["skills"].values():
         if s["norm"] == skill_norm and not s.get("via_manifest"):
             p = Path(s["path"])
-            backup_paths.append(p)
             _safe_remove_entry(p)
             removed = True
     return "disabled" if removed or (ws["id"] == "global" and tool_cfg.get("global_manifest")) else "already_off"
@@ -755,13 +776,16 @@ def toggle_agent_skill(
     skill_norm: str,
     tool_id: str,
     enable: bool,
-    source_ws: str | None = None,
-    source_tool: str | None = None,
+    source_path: str | None = None,
 ) -> dict[str, Any]:
     """1-click toggle: turn `skill_norm` ON/Update or OFF for `tool_id` in `global` or a `<repo_scope>`.
 
-    Safely ensures canonical copy exists in `~/.skills/` (or `~/.skills/repos/<scope>/`) BEFORE
-    unlinking or linking any agent folder, and records an automatic rollback snapshot!
+    The Hub copy is made sure of BEFORE any agent folder is linked or unlinked, so turning off the
+    last agent never loses the skill, and an automatic rollback snapshot is recorded first.
+
+    If the copies involved differ (the Hub copy vs. the agent folders being replaced or removed, or,
+    with no Hub copy yet, any copies in the scope), nothing is changed and the result carries
+    `conflict` with the variants; call again with `source_path` set to the chosen variant's path.
     """
     cfg = store.load()
     tool_cfg = cfg["tools"].get(tool_id)
@@ -775,7 +799,6 @@ def toggle_agent_skill(
 
     if scope == "global":
         hub_dir = hub_root / "global"
-        target_ws_list = [ws_map["global"]]
         scope_ws_ids = ["global"]
     else:
         rg = next((g for g in scan["repo_groups"] if g["name"] == scope), None)
@@ -786,16 +809,25 @@ def toggle_agent_skill(
         else:
             return {"error": f"Scope '{scope}' not found"}
         hub_dir = hub_root / "repos" / scope
-        target_ws_list = [ws_map[wid] for wid in scope_ws_ids if wid in ws_map]
-
+    target_ws_list = [ws_map[wid] for wid in scope_ws_ids if wid in ws_map]
     hub_skill_dir = hub_dir / skill_norm
-    best_src = _find_best_source_for_skill(
-        scan, hub_dir, skill_norm, scope_ws_ids, preferred_ws=source_ws, preferred_tool=source_tool
-    )
+
+    # With a Hub copy, only the folders this toggle replaces/removes can disagree with it; without one,
+    # the Hub is about to be filled, so every copy in the scope counts.
+    if hub_skill_dir.is_dir():
+        slots = [(ws["id"], tool_id) for ws in target_ws_list]
+    else:
+        slots = [(ws["id"], tid) for ws in target_ws_list for tid in ws["tools"]]
+    best_src, conflict = _resolve_source(scan, hub_skill_dir, skill_norm, slots, chosen_path=source_path)
+    if conflict:
+        return {
+            "error": f"'{skill_norm}' has {len(conflict['variants'])} different versions; choose which one to keep",
+            "conflict": {**conflict, "scope": scope, "tool": tool_id, "enable": enable},
+        }
     if best_src is None:
         return {"error": f"Skill '{skill_norm}' not found in scope '{scope}'"}
 
-    # Collect paths that may change so BackupManager creates a restorable snapshot first!
+    # Collect paths that may change so BackupManager creates a restorable snapshot first.
     candidate_backups: list[Path] = [hub_skill_dir]
     for ws in target_ws_list:
         slot = ws["tools"].get(tool_id)
@@ -812,27 +844,22 @@ def toggle_agent_skill(
         candidate_backups,
     )
 
-    dummy_list: list[Path] = []
-    # Always preserve canonical copy in Hub first so disabling the last agent NEVER loses the skill!
+    # Git-tracked repos keep real files and need no Hub copy when switching off.
     is_any_git_tracked = any(
         ws["tools"].get(tool_id, {}).get("git", {}).get("mode") == "tracked" for ws in target_ws_list
     )
     if not is_any_git_tracked or enable:
-        _ensure_skill_in_hub(hub_skill_dir, best_src, dummy_list)
+        _ensure_skill_in_hub(hub_skill_dir, best_src)
 
     actions_done = []
     for ws in target_ws_list:
         if enable:
             status = _activate_agent_slot(
-                ws, tool_cfg, hub_skill_dir, skill_norm, use_manifest_for_global_agy=True, backup_paths=dummy_list
+                ws, tool_cfg, hub_skill_dir, skill_norm, use_manifest_for_global_agy=True
             )
         else:
-            status = _deactivate_agent_slot(ws, tool_cfg, hub_dir, skill_norm, backup_paths=dummy_list)
+            status = _deactivate_agent_slot(ws, tool_cfg, hub_dir, skill_norm)
         actions_done.append({"workspace": ws["id"], "tool": tool_id, "status": status})
-
-    # Also align existing enabled sibling agents to Hub if we just updated Hub from a newer copy!
-    if enable and (source_ws or not hub_skill_dir.exists()):
-        pass
 
     return {
         "ok": True,
@@ -891,6 +918,11 @@ def _prune_legacy_manifest_entries(mf_path: Path, managed_dirs: set[str]) -> Non
         mf_path.unlink()
 
 
+def consolidation_choice_key(scope: str, skill_norm: str) -> str:
+    """Key under which the client sends its pick for a conflicted skill (`choices` in consolidate_to_hub)."""
+    return f"{scope}||{skill_norm}"
+
+
 def _plan_consolidation(
     cfg: dict[str, Any],
     hub_root: Path,
@@ -898,12 +930,37 @@ def _plan_consolidation(
     repo_scopes: list[dict[str, Any]],
     scan: dict[str, Any],
     scope: str = "all",
+    choices: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute exact, idempotent consolidation plan across Global and/or Repo scopes."""
+    """Compute an exact, idempotent consolidation plan across Global and/or Repo scopes.
+
+    A skill whose copies differ becomes a single `conflict` op (listing the variants) unless
+    `choices` names one of them; no other op is planned for it until then.
+    """
+    choices = choices or {}
     ws_map = {w["id"]: w for w in scan["_raw_workspaces"]}
     tools_by_id = {t["id"]: t for t in scan["tools"]}
     managed_global_dirs = _managed_global_agent_dirs(cfg)
     planned: list[dict[str, Any]] = []
+
+    def resolve(scope_id: str, hub_skill_dir: Path, norm: str, slots: list[tuple[str, str]]) -> dict[str, Any] | None:
+        """Source info for `norm`, or None after planning a conflict (or when no copy exists)."""
+        key = consolidation_choice_key(scope_id, norm)
+        src, conflict = _resolve_source(scan, hub_skill_dir, norm, slots, chosen_path=choices.get(key))
+        if conflict:
+            planned.append({
+                "action": "conflict",
+                "scope": scope_id,
+                "skill": norm,
+                "choice_key": key,
+                "variants": conflict["variants"],
+                "reason": "copies_differ_choose_one",
+            })
+            return None
+        if src is None:
+            return None
+        info = read_skill_entry(src)
+        return {"path": src, "md5": info["md5"] if info else None}
 
     # 1. Global consolidation
     if scope in ("all", "global"):
@@ -912,17 +969,16 @@ def _plan_consolidation(
         for grow in global_rows:
             norm = grow["norm"]
             hub_skill_dir = g_hub_dir / norm
-            best_src = _find_best_source_for_skill(scan, g_hub_dir, norm, ["global"])
-            if not best_src:
+            # Every agent copy in Global gets linked to the Hub, so all of them must agree.
+            src = resolve("global", hub_skill_dir, norm, [("global", tid) for tid in grow["agents"]])
+            if not src:
                 continue
-            best_g_info = read_skill_entry(best_src)
-            best_g_md5 = best_g_info["md5"] if best_g_info else grow["latest_md5"]
-            if not grow["in_hub"] or best_g_md5 != grow.get("hub_md5"):
+            if not grow["in_hub"] or src["md5"] != grow.get("hub_md5"):
                 planned.append({
                     "action": "hub_store",
                     "scope": "global",
                     "skill": norm,
-                    "source_path": str(best_src),
+                    "source_path": str(src["path"]),
                     "target_path": str(hub_skill_dir),
                     "reason": "consolidate_latest_to_global_hub",
                 })
@@ -934,8 +990,10 @@ def _plan_consolidation(
                             "action": "mount_skills_json",
                             "scope": "global",
                             "skill": norm,
+                            "workspace": "global",
                             "tool": tid,
                             "target_path": str(Path(tcfg["global_manifest"]).expanduser()),
+                            "symlink_target": str(hub_skill_dir),
                             "reason": "register_in_skills_json",
                         })
                     else:
@@ -943,6 +1001,7 @@ def _plan_consolidation(
                             "action": "symlink_skill",
                             "scope": "global",
                             "skill": norm,
+                            "workspace": "global",
                             "tool": tid,
                             "source": "hub:global",
                             "target": f"global:{tid}",
@@ -976,39 +1035,27 @@ def _plan_consolidation(
         for srow in rscope["shared_skills"]:
             norm = srow["norm"]
             hub_skill_dir = repo_hub_dir / norm
-            best_src = _find_best_source_for_skill(scan, repo_hub_dir, norm, [rscope["main_id"]])
-            if not best_src:
+            enabled_tids = [tid for tid, cell in srow["agents"].items() if cell["state"] in ("on", "outdated")]
+            # Every (member, enabled tool) slot ends up pointing at the Hub copy, so all of them must agree.
+            src = resolve(repo_id, hub_skill_dir, norm, [(wid, tid) for wid in member_ids for tid in enabled_tids])
+            if not src:
                 continue
-            best_info = read_skill_entry(best_src)
-            best_md5 = best_info["md5"] if best_info else srow["latest_md5"]
-            best_mtime = best_info["mtime"] if best_info else srow["latest_mtime"]
 
-            if not srow["in_hub"] or best_md5 != srow.get("hub_md5"):
+            if not srow["in_hub"] or src["md5"] != srow.get("hub_md5"):
                 planned.append({
                     "action": "hub_store",
                     "scope": repo_id,
                     "skill": norm,
-                    "source_path": str(best_src),
+                    "source_path": str(src["path"]),
                     "target_path": str(hub_skill_dir),
                     "reason": f"consolidate_to_repo_hub({repo_id})",
                 })
-            for tid, cell in srow["agents"].items():
-                if cell["state"] not in ("on", "outdated"):
-                    continue
+            for tid in enabled_tids:
                 for wid in member_ids:
-                    ws = ws_map[wid]
-                    slot = ws["tools"][tid]
+                    slot = ws_map[wid]["tools"][tid]
                     existing = next((s for s in slot["skills"].values() if s["norm"] == norm and not s["broken"]), None)
-                    # Don't overwrite a worktree copy whose content differs AND is newer than main/hub!
-                    if (
-                        wid != rscope["main_id"]
-                        and existing
-                        and existing["md5"] != best_md5
-                        and existing["mtime"] > best_mtime + 2
-                    ):
-                        continue
                     if slot["git"]["mode"] == "tracked":
-                        already_ok = bool(existing and existing["md5"] == best_md5)
+                        already_ok = bool(existing and existing["md5"] == src["md5"])
                     else:
                         already_ok = bool(
                             existing
@@ -1021,6 +1068,7 @@ def _plan_consolidation(
                             "action": "symlink_skill",
                             "scope": repo_id,
                             "skill": norm,
+                            "workspace": wid,
                             "tool": tid,
                             "source": f"hub:{repo_id}",
                             "target": f"{wid}:{tid}",
@@ -1036,10 +1084,14 @@ def consolidate_to_hub(
     store: ConfigStore,
     scope: str = "all",
     dry_run: bool = True,
+    choices: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Consolidate scattered Global and/or Repo skills into `~/.skills/` Hub,
-    preserving each agent's current ON/OFF state, linking worktrees to Main Repo's shared skills,
-    and leaving worktree experimental skills untouched!
+    """Consolidate scattered Global and/or Repo skills into the `~/.skills/` Hub,
+    preserving each agent's current ON/OFF state, linking worktrees to the repo's shared skills,
+    and leaving worktree experimental skills untouched.
+
+    Skills whose copies differ are returned as `conflict` ops; pass `choices`
+    ({choice_key: variant path}) to resolve them. Unresolved conflicts are skipped when applying.
     """
     from .restore import create_full_backup_bundle
 
@@ -1051,83 +1103,42 @@ def consolidate_to_hub(
     tools_by_id = {t["id"]: t for t in scan["tools"]}
 
     planned = _plan_consolidation(
-        cfg, hub_root, sb["global_scope"]["skills"], sb["repo_scopes"], scan, scope=scope
+        cfg, hub_root, sb["global_scope"]["skills"], sb["repo_scopes"], scan, scope=scope, choices=choices
     )
+    conflicts = [op for op in planned if op["action"] == "conflict"]
+    actionable = [op for op in planned if op["action"] != "conflict"]
 
-    if dry_run or not planned:
+    if dry_run or not actionable:
         return {
             "ok": True,
             "dry_run": dry_run,
-            "actionable_count": len(planned),
-            "skipped_count": 0,
+            "actionable_count": len(actionable),
+            "conflict_count": len(conflicts),
+            "skipped_count": 0 if dry_run else len(conflicts),
             "results": planned,
         }
 
-    # Execute! Step 1: Create full standalone recovery bundle BEFORE touching anything!
+    # Create a full standalone recovery bundle BEFORE touching anything, then run the plan in order
+    # (each skill's hub_store comes before the links that point at it).
     bundle = create_full_backup_bundle(store, label=f"pre-consolidate-{scope}")
-    dummy: list[Path] = []
-
-    if scope in ("all", "global"):
-        g_ws = ws_map["global"]
-        g_hub_dir = hub_root / "global"
-        for grow in sb["global_scope"]["skills"]:
-            norm = grow["norm"]
-            hub_skill_dir = g_hub_dir / norm
-            best_src = _find_best_source_for_skill(scan, g_hub_dir, norm, ["global"])
-            if not best_src:
-                continue
-            _ensure_skill_in_hub(hub_skill_dir, best_src, dummy)
-            for tid, cell in grow["agents"].items():
-                if cell["state"] in ("on", "outdated"):
-                    _activate_agent_slot(
-                        g_ws, tools_by_id[tid], hub_skill_dir, norm, use_manifest_for_global_agy=True, backup_paths=dummy
-                    )
-        g_agy = tools_by_id.get("gemini")
-        if g_agy and g_agy.get("global_manifest"):
-            _prune_legacy_manifest_entries(
-                Path(g_agy["global_manifest"]).expanduser(), _managed_global_agent_dirs(cfg)
+    for op in actionable:
+        action = op["action"]
+        if action == "hub_store":
+            _ensure_skill_in_hub(Path(op["target_path"]), Path(op["source_path"]))
+        elif action in ("symlink_skill", "mount_skills_json"):
+            _activate_agent_slot(
+                ws_map[op["workspace"]], tools_by_id[op["tool"]], Path(op["symlink_target"]), op["skill"],
+                use_manifest_for_global_agy=True,
             )
-
-    for rscope in sb["repo_scopes"]:
-        if scope not in ("all", rscope["id"]) or rscope["is_git_tracked"]:
-            continue
-        repo_id = rscope["id"]
-        repo_hub_dir = hub_root / "repos" / repo_id
-        member_ids = [rscope["main_id"]] + [w["id"] for w in rscope["worktrees"]]
-        for srow in rscope["shared_skills"]:
-            norm = srow["norm"]
-            hub_skill_dir = repo_hub_dir / norm
-            best_src = _find_best_source_for_skill(scan, repo_hub_dir, norm, [rscope["main_id"]])
-            if not best_src:
-                continue
-            best_info = read_skill_entry(best_src)
-            best_md5 = best_info["md5"] if best_info else srow["latest_md5"]
-            best_mtime = best_info["mtime"] if best_info else srow["latest_mtime"]
-
-            _ensure_skill_in_hub(hub_skill_dir, best_src, dummy)
-            for tid, cell in srow["agents"].items():
-                if cell["state"] not in ("on", "outdated"):
-                    continue
-                for wid in member_ids:
-                    ws = ws_map[wid]
-                    slot = ws["tools"][tid]
-                    existing = next((s for s in slot["skills"].values() if s["norm"] == norm and not s["broken"]), None)
-                    if (
-                        wid != rscope["main_id"]
-                        and existing
-                        and existing["md5"] != best_md5
-                        and existing["mtime"] > best_mtime + 2
-                    ):
-                        continue
-                    _activate_agent_slot(
-                        ws, tools_by_id[tid], hub_skill_dir, norm, use_manifest_for_global_agy=False, backup_paths=dummy
-                    )
+        elif action == "clean_skills_json":
+            _prune_legacy_manifest_entries(Path(op["target_path"]), _managed_global_agent_dirs(cfg))
 
     return {
         "ok": True,
         "dry_run": False,
-        "actionable_count": len(planned),
-        "skipped_count": 0,
+        "actionable_count": len(actionable),
+        "conflict_count": len(conflicts),
+        "skipped_count": len(conflicts),
         "backup_bundle_id": bundle["id"],
         "restore_script": bundle["restore_script"],
         "results": planned,
@@ -1156,7 +1167,7 @@ def graduate_skill(
     if source_ws not in ws_map:
         return {"error": f"Workspace '{source_ws}' not found"}
 
-    src_dir = _find_best_source_for_skill(scan, hub_root / "global", skill_norm, [source_ws], preferred_ws=source_ws)
+    src_dir = _find_skill_in_workspace(scan, source_ws, skill_norm)
     if not src_dir:
         return {"error": f"Skill '{skill_norm}' not found in '{source_ws}'"}
 
@@ -1202,15 +1213,14 @@ def graduate_skill(
         backup_candidates,
     )
 
-    dummy: list[Path] = []
-    _ensure_skill_in_hub(hub_skill_dir, src_dir, dummy)
+    _ensure_skill_in_hub(hub_skill_dir, src_dir)
 
     if target_scope == "global":
         g_ws = ws_map["global"]
         for tid in enable_tools:
             if tid in tools_by_id:
                 _activate_agent_slot(
-                    g_ws, tools_by_id[tid], hub_skill_dir, skill_norm, use_manifest_for_global_agy=True, backup_paths=dummy
+                    g_ws, tools_by_id[tid], hub_skill_dir, skill_norm, use_manifest_for_global_agy=True
                 )
         if clean_local:
             for ws in scan["_raw_workspaces"]:
@@ -1234,7 +1244,7 @@ def graduate_skill(
             for tid in enable_tools:
                 if tid in tools_by_id:
                     _activate_agent_slot(
-                        ws_map[wid], tools_by_id[tid], hub_skill_dir, skill_norm, use_manifest_for_global_agy=False, backup_paths=dummy
+                        ws_map[wid], tools_by_id[tid], hub_skill_dir, skill_norm, use_manifest_for_global_agy=False
                     )
 
     return {
@@ -1268,7 +1278,7 @@ def graduate_skills_batch(
         sws = str(raw.get("source_ws", ""))
         if not snorm or sws not in ws_map:
             continue
-        src_dir = _find_best_source_for_skill(scan, hub_root / "global", snorm, [sws], preferred_ws=sws)
+        src_dir = _find_skill_in_workspace(scan, sws, snorm)
         if not src_dir:
             continue
         sinfo = read_skill_entry(src_dir)
@@ -1330,17 +1340,16 @@ def graduate_skills_batch(
         backup_candidates,
     )
 
-    dummy: list[Path] = []
     for entry in resolved_items.values():
         snorm = entry["norm"]
         if target_scope == "global":
             hub_skill_dir = hub_root / "global" / snorm
-            _ensure_skill_in_hub(hub_skill_dir, entry["src_dir"], dummy)
+            _ensure_skill_in_hub(hub_skill_dir, entry["src_dir"])
             g_ws = ws_map["global"]
             for tid in entry["enable_tools"]:
                 if tid in tools_by_id:
                     _activate_agent_slot(
-                        g_ws, tools_by_id[tid], hub_skill_dir, snorm, use_manifest_for_global_agy=True, backup_paths=dummy
+                        g_ws, tools_by_id[tid], hub_skill_dir, snorm, use_manifest_for_global_agy=True
                     )
             if clean_local:
                 for ws in scan["_raw_workspaces"]:
@@ -1358,12 +1367,12 @@ def graduate_skills_batch(
                             _safe_remove_entry(cand)
         else:
             hub_skill_dir = hub_root / "repos" / target_scope / snorm
-            _ensure_skill_in_hub(hub_skill_dir, entry["src_dir"], dummy)
+            _ensure_skill_in_hub(hub_skill_dir, entry["src_dir"])
             for wid in member_ids:
                 for tid in entry["enable_tools"]:
                     if tid in tools_by_id:
                         _activate_agent_slot(
-                            ws_map[wid], tools_by_id[tid], hub_skill_dir, snorm, use_manifest_for_global_agy=False, backup_paths=dummy
+                            ws_map[wid], tools_by_id[tid], hub_skill_dir, snorm, use_manifest_for_global_agy=False
                         )
 
     return {
@@ -1411,11 +1420,10 @@ def delete_scope_skill(store: ConfigStore, scope: str, skill_norm: str) -> dict[
                 backup_paths.append(Path(tools_by_id[tid]["global_manifest"]).expanduser())
 
     snap = BackupManager(store).create_snapshot(f"Delete {skill_norm} from {scope}", backup_paths)
-    dummy: list[Path] = []
     for wid in member_ids:
         ws = ws_map[wid]
         for tid in list(ws["tools"].keys()):
-            _deactivate_agent_slot(ws, tools_by_id[tid], hub_dir, skill_norm, dummy)
+            _deactivate_agent_slot(ws, tools_by_id[tid], hub_dir, skill_norm)
     _safe_remove_entry(hub_skill_dir)
     return {"ok": True, "scope": scope, "skill": skill_norm, "snapshot_id": snap["id"]}
 

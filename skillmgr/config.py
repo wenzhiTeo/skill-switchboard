@@ -78,6 +78,8 @@ def default_config() -> dict[str, Any]:
         "default_cross_tool_mode": "copy",
         "default_worktree_mode": "copy",
         "scan_roots": default_scan_roots(),
+        # How many folder levels below each scan root to look for repositories (1 = direct children only).
+        "scan_depth": 3,
         "tools": copy.deepcopy(DEFAULT_TOOLS),
         "custom_projects": {},
         "hidden_workspaces": [],
@@ -118,6 +120,7 @@ class ConfigStore:
             "default_cross_tool_mode",
             "default_worktree_mode",
             "scan_roots",
+            "scan_depth",
             "custom_projects",
             "hidden_workspaces",
             "dismissed_inbox_ids",

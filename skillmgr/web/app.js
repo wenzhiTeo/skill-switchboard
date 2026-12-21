@@ -206,7 +206,9 @@ async function dismissInbox(id) {
 
 async function inboxAlignGlobalLatest(skillNorm, outdatedTools) {
   for (const tid of outdatedTools) {
-    await apiPost('/api/hub/toggle', { scope: 'global', skill: skillNorm, tool: tid, enable: true });
+    const res = await runToggle({ scope: 'global', skill: skillNorm, tool: tid, enable: true });
+    if (!res) return;
+    if (res.error) { showToast(res.error, 'err'); return; }
   }
   showToast(t('toastToggledOn', { skill: skillNorm, tool: outdatedTools.join(', ') }));
   await refreshAll();
@@ -569,8 +571,78 @@ function _renderSkillRowHtml(scopeId, row, tools) {
 
 // ─── Switchboard Direct Actions ───────────────────────────────────────
 
+// ─── Version conflicts ────────────────────────────────────────────────
+// The server never guesses which of several differing copies is right (git checkout / clone reset
+// modification times), so when copies differ it returns a `conflict` and the user picks one here.
+
+function _variantLocationLabel(loc) {
+  if (loc === 'hub') return 'Hub';
+  const i = loc.lastIndexOf(':');
+  return i < 0 ? loc : `${loc.slice(0, i)} · ${getToolMeta(loc.slice(i + 1)).label}`;
+}
+
+// Default pick: the Hub copy (what the user settled on before), else the newest.
+function _defaultVariantPath(variants) {
+  return (variants.find(v => v.locations.includes('hub')) || variants[0]).path;
+}
+
+function _renderVariantOptions(name, variants, checkedPath) {
+  return variants.map((v, idx) => `<label class="variant-opt">
+      <input type="radio" name="${esc(name)}" value="${esc(v.path)}" ${v.path === checkedPath ? 'checked' : ''}>
+      <div>
+        <div><strong>${esc(v.locations.map(_variantLocationLabel).join(', '))}</strong>
+          ${idx === 0 ? `<span class="badge b-gray">${esc(t('conflictNewestHint'))}</span>` : ''}</div>
+        <div class="skill-meta mono">${esc(v.mtime_iso)} · md5 ${esc(v.md5.slice(0, 8))} · ${esc(v.path)}</div>
+      </div>
+    </label>`).join('');
+}
+
+// Resolves to the chosen variant's path, or null if the user cancels (button, ×, or click outside).
+function pickVariant(conflict) {
+  return new Promise(resolve => {
+    const modal = document.getElementById('action-modal');
+    let done = false;
+    let observer = null;
+    const finish = val => {
+      if (done) return;
+      done = true;
+      observer?.disconnect();
+      closeModal('action-modal');
+      resolve(val);
+    };
+    document.getElementById('action-modal-title').textContent = t('conflictTitle');
+    document.getElementById('action-modal-sub').textContent = t('conflictSub', { skill: conflict.skill, n: conflict.variants.length });
+    document.getElementById('action-modal-body').innerHTML =
+      `<div class="variant-list">${_renderVariantOptions('variant-pick', conflict.variants, _defaultVariantPath(conflict.variants))}</div>`;
+    document.getElementById('action-modal-footer').innerHTML = `
+      <button class="btn btn-ghost" id="variant-diff-btn">${esc(t('btnDiff'))}</button>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-secondary" id="variant-cancel-btn">${esc(t('btnCancel'))}</button>
+        <button class="btn btn-primary" id="variant-keep-btn">${esc(t('conflictKeepBtn'))}</button>
+      </div>`;
+    document.getElementById('variant-diff-btn').onclick = () => openDiffModal(conflict.skill);
+    document.getElementById('variant-cancel-btn').onclick = () => finish(null);
+    document.getElementById('variant-keep-btn').onclick = () =>
+      finish(document.querySelector('input[name="variant-pick"]:checked')?.value || null);
+    modal.classList.add('show');
+    observer = new MutationObserver(() => { if (!modal.classList.contains('show')) finish(null); });
+    observer.observe(modal, { attributes: true, attributeFilter: ['class'] });
+  });
+}
+
+// POST a toggle; if the copies involved differ, ask which version to keep and retry with it.
+// Resolves to the server result, or null if the user cancelled the choice.
+async function runToggle(payload) {
+  const res = await apiPost('/api/hub/toggle', payload);
+  if (!res.conflict) return res;
+  const picked = await pickVariant(res.conflict);
+  if (!picked) return null;
+  return apiPost('/api/hub/toggle', { ...payload, source_path: picked });
+}
+
 async function toggleSkill(scope, skill, toolId, enable) {
-  const res = await apiPost('/api/hub/toggle', { scope, skill, tool: toolId, enable });
+  const res = await runToggle({ scope, skill, tool: toolId, enable });
+  if (!res) return;
   if (res.error) { showToast(res.error, 'err'); return; }
   const toolName = getToolMeta(toolId).label;
   showToast(
@@ -600,8 +672,13 @@ async function graduateSkill(skill, sourceWs, targetScope, cleanLocal) {
 async function syncRepoWorktrees(repoId) {
   const res = await apiPost('/api/hub/sync-worktrees', { repo: repoId });
   if (res.error) { showToast(res.error, 'err'); return; }
-  showToast(t('toastSyncedWts', { repo: repoId }));
   await refreshAll();
+  if (res.conflict_count) {
+    // Skills whose copies differ were left alone; let the user choose a version for each.
+    await openConsolidateModal(repoId);
+    return;
+  }
+  showToast(t('toastSyncedWts', { repo: repoId }));
 }
 
 async function deleteScopeSkill(scope, skill) {
@@ -736,7 +813,23 @@ async function openConsolidateModal(scope = 'all') {
     return;
   }
 
-  document.getElementById('action-modal-body').innerHTML = _renderOpsTable(ops);
+  const conflicts = ops.filter(o => o.action === 'conflict');
+  const plainOps = ops.filter(o => o.action !== 'conflict');
+  const conflictHtml = conflicts.length
+    ? `<div class="conflict-block">
+        <div class="conflict-head">${esc(t('consolidateConflictsHead', { n: conflicts.length }))}</div>
+        ${conflicts.map((c, i) => `<div class="conflict-item">
+          <div class="conflict-skill">
+            <strong class="mono">${esc(c.skill)}</strong>
+            <span class="badge b-gray">${esc(c.scope)}</span>
+            <button class="btn btn-ghost btn-xs" onclick="openDiffModal('${esc(c.skill)}')">${esc(t('btnDiff'))}</button>
+          </div>
+          <div class="variant-list">${_renderVariantOptions(`cf-${i}`, c.variants, _defaultVariantPath(c.variants))}</div>
+        </div>`).join('')}
+      </div>`
+    : '';
+  document.getElementById('action-modal-body').innerHTML =
+    conflictHtml + (plainOps.length || !conflicts.length ? _renderOpsTable(plainOps) : '');
   document.getElementById('action-modal-footer').innerHTML = `
     <span style="font-size:12px;color:var(--muted)">${esc(t('modalDryRunFoot'))}</span>
     <div style="display:flex;gap:8px">
@@ -745,9 +838,14 @@ async function openConsolidateModal(scope = 'all') {
     </div>
   `;
   document.getElementById('consolidate-go-btn').onclick = async (ev) => {
+    const choices = {};
+    conflicts.forEach((c, i) => {
+      const picked = document.querySelector(`input[name="cf-${i}"]:checked`);
+      if (picked) choices[c.choice_key] = picked.value;
+    });
     ev.target.disabled = true;
     ev.target.textContent = t('btnApplying');
-    const exec = await apiPost('/api/hub/consolidate', { scope, dry_run: false });
+    const exec = await apiPost('/api/hub/consolidate', { scope, dry_run: false, choices });
     closeModal('action-modal');
     if (exec.error) { showToast(exec.error, 'err'); return; }
     showToast(t('toastConsolidated', { id: exec.backup_bundle_id || '' }));

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -167,15 +168,20 @@ class SkillManagerAPI:
             skill_norm=str(payload.get("skill", "")),
             tool_id=str(payload.get("tool", "")),
             enable=bool(payload.get("enable", True)),
-            source_ws=payload.get("source_ws") or None,
-            source_tool=payload.get("source_tool") or None,
+            source_path=str(payload["source_path"]) if payload.get("source_path") else None,
         )
 
     def post_hub_consolidate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_choices = payload.get("choices")
+        choices = (
+            {str(k): str(v) for k, v in raw_choices.items() if v}
+            if isinstance(raw_choices, dict) else None
+        )
         return consolidate_to_hub(
             self.store,
             scope=str(payload.get("scope", "all")),
             dry_run=bool(payload.get("dry_run", True)),
+            choices=choices,
         )
 
     def post_hub_graduate(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -500,6 +506,10 @@ class SkillManagerAPI:
 
 
 def make_handler(api: SkillManagerAPI):
+    # Every POST scans, snapshots and then moves files; two running at once (a double click, two tabs)
+    # would each act on a scan the other is invalidating. One at a time.
+    mutation_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
             pass
@@ -657,7 +667,8 @@ def make_handler(api: SkillManagerAPI):
             if fn is None:
                 self._send_json({"error": "not found"}, 404)
                 return
-            res = fn(payload)
+            with mutation_lock:
+                res = fn(payload)
             code = 400 if "error" in res and not res.get("ok") else 200
             self._send_json(res, code)
 
