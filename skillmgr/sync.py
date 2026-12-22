@@ -11,17 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigStore
-from .scanner import SKIP_NAMES, SKIP_SUFFIXES, norm_skill_name, scan_all
+from .scanner import is_skipped_name, norm_skill_name, scan_all
 
 
 def _ignore_copy_patterns(_dir: str, names: list[str]) -> set[str]:
-    ignored = set()
-    for n in names:
-        if n in SKIP_NAMES or n.startswith("."):
-            ignored.add(n)
-        elif any(n.endswith(suf) for suf in SKIP_SUFFIXES):
-            ignored.add(n)
-    return ignored
+    return {n for n in names if is_skipped_name(n)}
+
+
+def _ignore_backup_patterns(_dir: str, names: list[str]) -> set[str]:
+    """Like `_ignore_copy_patterns`, but keeps `.git`: the original is about to be removed, history included."""
+    return {n for n in names if n != ".git" and is_skipped_name(n)}
 
 
 def _safe_remove_entry(path: Path) -> None:
@@ -30,6 +29,19 @@ def _safe_remove_entry(path: Path) -> None:
         path.unlink()
     elif path.is_dir():
         shutil.rmtree(path)
+
+
+def _replace_with_copy(src: Path, dst: Path) -> None:
+    """Replace `dst` with a real copy of `src`. `dst` is only removed once the copy is complete."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.tmp-{uuid.uuid4().hex[:6]}"
+    try:
+        shutil.copytree(src, tmp, symlinks=False, ignore=_ignore_copy_patterns)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    _safe_remove_entry(dst)
+    tmp.rename(dst)
 
 
 def _compute_symlink_target(source_path: Path, target_path: Path, same_workspace: bool) -> str:
@@ -86,7 +98,7 @@ class BackupManager:
                 })
             elif p.is_dir():
                 backup_sub = items_dir / f"item_{idx}_{p.name}"
-                shutil.copytree(p, backup_sub, symlinks=True, ignore=_ignore_copy_patterns)
+                shutil.copytree(p, backup_sub, symlinks=True, ignore=_ignore_backup_patterns)
                 entries.append({
                     "original_path": p_str,
                     "kind": "dir",
@@ -125,9 +137,12 @@ class BackupManager:
     def _prune_old_snapshots(self) -> None:
         if not self.backups_dir.exists():
             return
-        max_keep = int(self.store.load().get("max_backups", 30))
-        snaps = sorted([d for d in self.backups_dir.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True)
-        for old in snaps[max_keep:]:
+        max_keep = max(1, int(self.store.load().get("max_backups", 30)))
+        dirs = sorted([d for d in self.backups_dir.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True)
+        # Full bundles (`bundle_*`) and snapshots each have their own quota, so neither pushes the other out.
+        bundles = [d for d in dirs if d.name.startswith("bundle_")]
+        snaps = [d for d in dirs if not d.name.startswith("bundle_")]
+        for old in bundles[max_keep:] + snaps[max_keep:]:
             shutil.rmtree(old, ignore_errors=True)
 
     def list_snapshots(self) -> list[dict[str, Any]]:
@@ -251,9 +266,7 @@ def execute_operations(
                     res["executed"] = False
                     res["status"] = "skipped_same_path"
                 else:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    _safe_remove_entry(dst)
-                    shutil.copytree(src, dst, symlinks=False, ignore=_ignore_copy_patterns)
+                    _replace_with_copy(src, dst)
                     res["executed"] = True
                     res["status"] = "copied"
 

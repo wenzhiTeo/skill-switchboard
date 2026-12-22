@@ -15,6 +15,17 @@ from .config import ConfigStore
 
 SKIP_NAMES = {".DS_Store", "__pycache__", ".git", ".venv", "node_modules"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
+
+
+def is_skipped_name(name: str) -> bool:
+    """True for caches and OS litter that are not part of a skill.
+
+    Other dotfiles (.env, .gitignore, .mcp.json, ...) ARE part of it. The content fingerprint and every
+    copy use this same rule, so copies that compare equal really are interchangeable.
+    """
+    return name in SKIP_NAMES or name.startswith("._") or Path(name).suffix in SKIP_SUFFIXES
+
+
 MAX_DIFF_FILE_BYTES = 512 * 1024  # 512 KB cap for text diff preview
 
 
@@ -76,13 +87,11 @@ def _collect_skill_files(skill_dir: Path, include_content: bool = False) -> tupl
     total_bytes = 0
 
     for root, dirs, filenames in os.walk(real_dir):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES and not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if not is_skipped_name(d))
         for fname in sorted(filenames):
-            if fname in SKIP_NAMES or fname.startswith("."):
+            if is_skipped_name(fname):
                 continue
             p = Path(root) / fname
-            if p.suffix in SKIP_SUFFIXES:
-                continue
             try:
                 st = p.stat()
             except OSError:

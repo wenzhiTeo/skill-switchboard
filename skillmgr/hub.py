@@ -17,19 +17,16 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from pathlib import Path
 from typing import Any
 
 from .config import ConfigStore
 from .scanner import (
-    SKIP_NAMES,
-    SKIP_SUFFIXES,
     norm_skill_name,
     read_skill_entry,
     scan_all,
 )
-from .sync import BackupManager, _ignore_copy_patterns, _safe_remove_entry
+from .sync import BackupManager, _replace_with_copy, _safe_remove_entry
 
 
 def _scan_hub_dir(hub_dir: Path) -> dict[str, dict[str, Any]]:
@@ -622,9 +619,7 @@ def _ensure_skill_in_hub(hub_skill_dir: Path, source_dir: Path) -> None:
         src_info = read_skill_entry(src_real)
         if cur_info and src_info and not cur_info["broken"] and cur_info["md5"] == src_info["md5"]:
             return
-    hub_skill_dir.parent.mkdir(parents=True, exist_ok=True)
-    _safe_remove_entry(hub_skill_dir)
-    shutil.copytree(src_real, hub_skill_dir, symlinks=False, ignore=_ignore_copy_patterns)
+    _replace_with_copy(src_real, hub_skill_dir)
 
 
 def _find_skill_in_workspace(scan: dict[str, Any], ws_id: str, skill_norm: str) -> Path | None:
@@ -733,8 +728,7 @@ def _activate_agent_slot(
     # If git-tracked repo, copy real files instead of symlink
     if slot["git"]["mode"] == "tracked":
         if not (target_dir.exists() and not target_dir.is_symlink() and target_dir.resolve() == hub_skill_dir.resolve()):
-            _safe_remove_entry(target_dir)
-            shutil.copytree(hub_skill_dir.resolve(), target_dir, symlinks=False, ignore=_ignore_copy_patterns)
+            _replace_with_copy(hub_skill_dir.resolve(), target_dir)
         return "copied_git_tracked"
 
     # Symlink to canonical Hub directory!
@@ -1145,6 +1139,42 @@ def consolidate_to_hub(
     }
 
 
+def _slot_skill_paths(slot: dict[str, Any], skill_norm: str) -> list[Path]:
+    """Every path `_activate_agent_slot` may replace in `slot`, old spellings (`api_create`) included."""
+    paths = [Path(slot["path"]) / skill_norm]
+    paths += [Path(s["path"]) for s in slot["skills"].values() if s["norm"] == skill_norm and not s.get("via_manifest")]
+    return paths
+
+
+def _split_project_copies(
+    scan: dict[str, Any], hub_root: Path, skill_norm: str, promoted_md5: str
+) -> tuple[list[Path], list[str]]:
+    """Project copies of a skill being promoted to Global: (redundant paths, locations to keep).
+
+    Only copies identical to the promoted content are redundant. Another repo may use the same name for
+    a skill of its own; that one, its Hub copy and the links to it all stay.
+    """
+    redundant: list[Path] = []
+    kept: list[str] = []
+    for ws in scan["_raw_workspaces"]:
+        if ws["id"] == "global":
+            continue
+        for tid, slot in ws["tools"].items():
+            for s in slot["skills"].values():
+                if s["norm"] != skill_norm or s.get("via_manifest"):
+                    continue
+                if s["broken"] or s["md5"] == promoted_md5:
+                    redundant.append(Path(s["path"]))
+                else:
+                    kept.append(f"{ws['id']}:{tid}")
+    for scope in [g["name"] for g in scan["repo_groups"]] + list(scan["standalone_ids"]):
+        hub_copy = hub_root / "repos" / scope / skill_norm
+        info = read_skill_entry(hub_copy)
+        if info and (info["broken"] or info["md5"] == promoted_md5):
+            redundant.append(hub_copy)
+    return redundant, kept
+
+
 def graduate_skill(
     store: ConfigStore,
     skill_norm: str,
@@ -1155,7 +1185,8 @@ def graduate_skill(
 ) -> dict[str, Any]:
     """Graduate a worktree experimental skill (or repo skill) to:
       - `target_scope == '<repo_id>'`: Repo Shared (links across Main + all Worktrees of that repo!)
-      - `target_scope == 'global'`:    Global Hub (`~/.skills/<name>`, enables selected tools, cleans repo copies if requested!)
+      - `target_scope == 'global'`:    Global Hub (`~/.skills/<name>`, enables selected tools; if requested, removes the
+        project copies identical to it and reports the differing ones in `kept_copies`)
     """
     cfg = store.load()
     hub_root = store.hub_dir(cfg)
@@ -1178,24 +1209,21 @@ def graduate_skill(
             if any(s["norm"] == skill_norm and not s["broken"] for s in slot["skills"].values())
         ] or [scan["primary_tool"]]
 
-    backup_candidates: list[Path] = []
+    redundant: list[Path] = []
+    kept: list[str] = []
+    if target_scope == "global" and clean_local:
+        redundant, kept = _split_project_copies(scan, hub_root, skill_norm, read_skill_entry(src_dir)["md5"])
+
+    backup_candidates: list[Path] = list(redundant)
     if target_scope == "global":
         hub_skill_dir = hub_root / "global" / skill_norm
         backup_candidates.append(hub_skill_dir)
         g_ws = ws_map["global"]
         for tid in enable_tools:
             if tid in g_ws["tools"]:
-                backup_candidates.append(Path(g_ws["tools"][tid]["path"]) / skill_norm)
+                backup_candidates.extend(_slot_skill_paths(g_ws["tools"][tid], skill_norm))
             if tools_by_id.get(tid, {}).get("global_manifest"):
                 backup_candidates.append(Path(tools_by_id[tid]["global_manifest"]).expanduser())
-        if clean_local:
-            for ws in scan["_raw_workspaces"]:
-                if ws["id"] == "global":
-                    continue
-                for slot in ws["tools"].values():
-                    for s in slot["skills"].values():
-                        if s["norm"] == skill_norm and not s.get("via_manifest"):
-                            backup_candidates.append(Path(s["path"]))
     else:
         rg = next((g for g in scan["repo_groups"] if g["name"] == target_scope), None)
         member_ids = rg["member_ids"] if rg else ([target_scope] if target_scope in ws_map else [])
@@ -1206,7 +1234,7 @@ def graduate_skill(
         for wid in member_ids:
             for tid in enable_tools:
                 if tid in ws_map[wid]["tools"]:
-                    backup_candidates.append(Path(ws_map[wid]["tools"][tid]["path"]) / skill_norm)
+                    backup_candidates.extend(_slot_skill_paths(ws_map[wid]["tools"][tid], skill_norm))
 
     snap = BackupManager(store).create_snapshot(
         f"Graduate {skill_norm} from {source_ws} -> {target_scope}",
@@ -1222,21 +1250,8 @@ def graduate_skill(
                 _activate_agent_slot(
                     g_ws, tools_by_id[tid], hub_skill_dir, skill_norm, use_manifest_for_global_agy=True
                 )
-        if clean_local:
-            for ws in scan["_raw_workspaces"]:
-                if ws["id"] == "global":
-                    continue
-                for slot in ws["tools"].values():
-                    for s in slot["skills"].values():
-                        if s["norm"] == skill_norm and not s.get("via_manifest"):
-                            _safe_remove_entry(Path(s["path"]))
-            # Also clean repo hub copy if one existed
-            repos_root = hub_root / "repos"
-            if repos_root.is_dir():
-                for rdir in repos_root.iterdir():
-                    cand = rdir / skill_norm
-                    if cand.exists() or cand.is_symlink():
-                        _safe_remove_entry(cand)
+        for p in redundant:
+            _safe_remove_entry(p)
     else:
         rg = next((g for g in scan["repo_groups"] if g["name"] == target_scope), None)
         member_ids = rg["member_ids"] if rg else [target_scope]
@@ -1251,6 +1266,7 @@ def graduate_skill(
         "ok": True,
         "skill": skill_norm,
         "target_scope": target_scope,
+        "kept_copies": kept,
         "snapshot_id": snap["id"],
     }
 
@@ -1293,6 +1309,7 @@ def graduate_skills_batch(
                 "norm": snorm,
                 "source_ws": sws,
                 "src_dir": src_dir,
+                "md5": sinfo["md5"] if sinfo else "",
                 "mtime": mt,
                 "enable_tools": sorted(set((prev["enable_tools"] if prev else []) + enable_tools)),
             }
@@ -1310,30 +1327,28 @@ def graduate_skills_batch(
 
     # Collect ALL affected paths across the batch for ONE atomic rollback snapshot
     backup_candidates: list[Path] = []
+    kept: list[str] = []
     for entry in resolved_items.values():
         snorm = entry["norm"]
+        entry["redundant"] = []
         if target_scope == "global":
+            if clean_local:
+                entry["redundant"], entry_kept = _split_project_copies(scan, hub_root, snorm, entry["md5"])
+                backup_candidates.extend(entry["redundant"])
+                kept.extend(f"{snorm} @ {loc}" for loc in entry_kept)
             backup_candidates.append(hub_root / "global" / snorm)
             g_ws = ws_map["global"]
             for tid in entry["enable_tools"]:
                 if tid in g_ws["tools"]:
-                    backup_candidates.append(Path(g_ws["tools"][tid]["path"]) / snorm)
+                    backup_candidates.extend(_slot_skill_paths(g_ws["tools"][tid], snorm))
                 if tools_by_id.get(tid, {}).get("global_manifest"):
                     backup_candidates.append(Path(tools_by_id[tid]["global_manifest"]).expanduser())
-            if clean_local:
-                for ws in scan["_raw_workspaces"]:
-                    if ws["id"] == "global":
-                        continue
-                    for slot in ws["tools"].values():
-                        for s in slot["skills"].values():
-                            if s["norm"] == snorm and not s.get("via_manifest"):
-                                backup_candidates.append(Path(s["path"]))
         else:
             backup_candidates.append(hub_root / "repos" / target_scope / snorm)
             for wid in member_ids:
                 for tid in entry["enable_tools"]:
                     if tid in ws_map[wid]["tools"]:
-                        backup_candidates.append(Path(ws_map[wid]["tools"][tid]["path"]) / snorm)
+                        backup_candidates.extend(_slot_skill_paths(ws_map[wid]["tools"][tid], snorm))
 
     snap = BackupManager(store).create_snapshot(
         f"Batch graduate {len(resolved_items)} skill(s) -> {target_scope}",
@@ -1351,20 +1366,8 @@ def graduate_skills_batch(
                     _activate_agent_slot(
                         g_ws, tools_by_id[tid], hub_skill_dir, snorm, use_manifest_for_global_agy=True
                     )
-            if clean_local:
-                for ws in scan["_raw_workspaces"]:
-                    if ws["id"] == "global":
-                        continue
-                    for slot in ws["tools"].values():
-                        for s in slot["skills"].values():
-                            if s["norm"] == snorm and not s.get("via_manifest"):
-                                _safe_remove_entry(Path(s["path"]))
-                repos_root = hub_root / "repos"
-                if repos_root.is_dir():
-                    for rdir in repos_root.iterdir():
-                        cand = rdir / snorm
-                        if cand.exists() or cand.is_symlink():
-                            _safe_remove_entry(cand)
+            for p in entry["redundant"]:
+                _safe_remove_entry(p)
         else:
             hub_skill_dir = hub_root / "repos" / target_scope / snorm
             _ensure_skill_in_hub(hub_skill_dir, entry["src_dir"])
@@ -1380,6 +1383,7 @@ def graduate_skills_batch(
         "count": len(resolved_items),
         "skills": sorted(resolved_items.keys()),
         "target_scope": target_scope,
+        "kept_copies": kept,
         "snapshot_id": snap["id"],
     }
 

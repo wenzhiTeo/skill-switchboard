@@ -653,6 +653,11 @@ async function toggleSkill(scope, skill, toolId, enable) {
   await refreshAll();
 }
 
+function keptCopiesNote(res) {
+  const kept = res.kept_copies || [];
+  return kept.length ? ' ' + t('noteKeptCopies', { list: kept.join(', ') }) : '';
+}
+
 async function graduateSkill(skill, sourceWs, targetScope, cleanLocal) {
   if (targetScope === 'global' && !confirm(t('confirmPromoteGlobal', { skill }))) return;
   const res = await apiPost('/api/hub/graduate', {
@@ -661,7 +666,7 @@ async function graduateSkill(skill, sourceWs, targetScope, cleanLocal) {
   if (res.error) { showToast(res.error, 'err'); return; }
   showToast(
     targetScope === 'global'
-      ? t('toastGraduatedGlobal', { skill })
+      ? t('toastGraduatedGlobal', { skill }) + keptCopiesNote(res)
       : t('toastGraduatedRepo', { skill, repo: targetScope }),
     'ok',
     res.snapshot_id,
@@ -757,7 +762,7 @@ async function batchGraduateExp(targetScope) {
   STATE.expSelected.clear();
   showToast(
     targetScope === 'global'
-      ? t('toastBatchGradGlobal', { n: res.count })
+      ? t('toastBatchGradGlobal', { n: res.count }) + keptCopiesNote(res)
       : t('toastBatchGradRepo', { n: res.count, repo: targetScope }),
     'ok',
     res.snapshot_id,
@@ -999,7 +1004,7 @@ async function restoreBundleUI(bundleId) {
   if (!confirm(t('confirmRestoreBundle', { id: bundleId, target }))) return;
   const res = await apiPost('/api/restore/apply-bundle', { bundle_id: bundleId, target, dry_run: false });
   if (res.error) { showToast(res.error, 'err'); return; }
-  showToast(t('toastBundleRestored', { id: bundleId, n: res.actionable_count }));
+  showToast(t('toastBundleRestored', { id: bundleId, n: res.actionable_count }), 'ok', res.snapshot_id);
   await refreshAll();
   renderRecoverModalBody(target);
 }

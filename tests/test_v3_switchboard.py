@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,8 +35,10 @@ from skillmgr.hub import (
 from skillmgr.restore import (
     create_full_backup_bundle,
     materialize_target,
+    restore_from_bundle,
 )
 from skillmgr.scanner import get_skill_view_payload
+from skillmgr.sync import BackupManager
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -389,6 +392,138 @@ class SwitchboardV3Test(unittest.TestCase):
         shutil.rmtree(self.g_cl / "wiki-sync")
         self.assertTrue(toggle_agent_skill(self.store, "global", "wiki-sync", "claude", enable=True)["ok"])
         self.assertTrue((self.g_cl / "wiki-sync").is_symlink())
+
+    # ── Data safety: nothing the tool replaces or removes may become unrecoverable ──
+
+    def _add_repo_with_own_api_create(self) -> Path:
+        """Second repo whose `api-create` is a different skill that merely shares the name."""
+        other = self.code / "other"
+        other.mkdir()
+        _git(other, "init", "-b", "main")
+        (other / ".gitignore").write_text(".codebuddy\n.claude\n.agents\n", encoding="utf-8")
+        _git(other, "add", ".")
+        _git(other, "commit", "-m", "init")
+        _write_skill(other / ".codebuddy" / "skills", "api-create", "# Other repo's own version\n")
+        return other / ".codebuddy" / "skills" / "api-create"
+
+    def _assert_promotion_spared_other_repo(self, res: dict, other_link: Path) -> None:
+        self.assertTrue(res["ok"])
+        self.assertIn("Shared", (self.hub / "global" / "api-create" / "SKILL.md").read_text())
+        # svc's identical copies are gone, the other repo's skill still works and is reported.
+        self.assertFalse(os.path.lexists(self.repo / ".codebuddy" / "skills" / "api-create"))
+        self.assertFalse((self.hub / "repos" / "svc" / "api-create").exists())
+        self.assertIn("own version", (other_link / "SKILL.md").read_text())
+        self.assertTrue(any("other:codebuddy" in k for k in res["kept_copies"]))
+        # Rollback brings back svc's Hub copy as well, so its links work again.
+        BackupManager(self.store).rollback(res["snapshot_id"])
+        self.assertIn("Shared", (self.repo / ".codebuddy" / "skills" / "api-create" / "SKILL.md").read_text())
+
+    def test_09_promote_to_global_keeps_other_repos_different_skill(self) -> None:
+        other_link = self._add_repo_with_own_api_create()
+        consolidate_to_hub(self.store, scope="all", dry_run=False)
+        res = graduate_skill(self.store, "api-create", "svc", "global")
+        self._assert_promotion_spared_other_repo(res, other_link)
+
+    def test_10_batch_promote_keeps_other_repos_different_skill(self) -> None:
+        other_link = self._add_repo_with_own_api_create()
+        consolidate_to_hub(self.store, scope="all", dry_run=False)
+        res = graduate_skills_batch(self.store, [{"skill": "api-create", "source_ws": "svc"}], "global")
+        self._assert_promotion_spared_other_repo(res, other_link)
+
+    def test_11_graduate_backs_up_old_spelling_it_replaces(self) -> None:
+        old = _write_skill(self.wt1 / ".codebuddy" / "skills", "auto_develop", "# wt1 old spelling\n")
+        wt2_id = next(
+            e["workspace"] for r in build_switchboard(self.store)["repo_scopes"]
+            for e in r["experimental_skills"] if "Experimental" in e["description"]
+        )
+        res = graduate_skill(self.store, "auto-develop", wt2_id, "svc", clean_local=False)
+        self.assertFalse(old.exists())
+        BackupManager(self.store).rollback(res["snapshot_id"])
+        self.assertIn("wt1 old spelling", (old / "SKILL.md").read_text())
+
+    def test_12_bundle_restores_skills_after_hub_is_lost(self) -> None:
+        consolidate_to_hub(self.store, scope="all", dry_run=False)
+        bundle = create_full_backup_bundle(self.store, label="linked")
+        shutil.rmtree(self.hub)
+        shutil.rmtree(self.g_cb)
+        subprocess.run([sys.executable, bundle["restore_script"], "--target", "global", "--apply"], check=True, capture_output=True)
+        self.assertIn("# Wiki", (self.g_cb / "wiki-sync" / "SKILL.md").read_text())
+        self.assertFalse((self.hub / "repos").exists())
+
+        # Restoring one worktree also brings back the repo's missing Hub skills its links need.
+        link = self.repo / ".codebuddy" / "skills" / "api-create"
+        self.assertFalse(link.exists())
+        wt1_id = next(w["id"] for r in build_switchboard(self.store)["repo_scopes"] for w in r["worktrees"] if w["path"].endswith("svc-wt1"))
+        self.assertTrue(restore_from_bundle(self.store, bundle["id"], target=wt1_id, dry_run=False)["ok"])
+        self.assertTrue((link / "SKILL.md").is_file())
+
+    def test_13_restore_keeps_what_it_replaces(self) -> None:
+        consolidate_to_hub(self.store, scope="all", dry_run=False)
+        bundle = create_full_backup_bundle(self.store, label="old")
+        wiki = self.hub / "global" / "wiki-sync" / "SKILL.md"
+        wiki.write_text("# Wiki edited after backup\n", encoding="utf-8")
+        _write_skill(self.hub / "global", "added-later", "# Added later\n")
+
+        res = restore_from_bundle(self.store, bundle["id"], target="global", dry_run=False)
+        self.assertNotIn("edited", wiki.read_text())
+        self.assertTrue((self.hub / "global" / "added-later" / "SKILL.md").is_file())
+        BackupManager(self.store).rollback(res["snapshot_id"])
+        self.assertIn("edited", wiki.read_text())
+
+        subprocess.run([sys.executable, bundle["restore_script"], "--target", "global", "--apply"], check=True, capture_output=True)
+        self.assertNotIn("edited", wiki.read_text())
+        kept = [p.read_text() for p in Path(bundle["bundle_dir"]).glob("replaced_*/*_wiki-sync/SKILL.md")]
+        self.assertEqual(kept, ["# Wiki edited after backup\n"])
+
+    def test_14_consolidate_can_undo_replacing_the_hub_copy(self) -> None:
+        hub_md = _write_skill(self.hub / "global", "wiki-sync", "# Old hub content\n") / "SKILL.md"
+        plan = consolidate_to_hub(self.store, scope="global", dry_run=True)
+        op = next(o for o in plan["results"] if o["action"] == "conflict")
+        local = next(v["path"] for v in op["variants"] if "hub" not in v["locations"])
+        res = consolidate_to_hub(self.store, scope="global", dry_run=False, choices={op["choice_key"]: local})
+        self.assertNotIn("Old hub", hub_md.read_text())
+        restore_from_bundle(self.store, res["backup_bundle_id"], target="global", dry_run=False)
+        self.assertIn("Old hub", hub_md.read_text())
+
+    def test_15_dotfiles_are_part_of_a_skill(self) -> None:
+        env = self.g_cb / "wiki-sync" / ".env"
+        env.write_text("A=1\n", encoding="utf-8")
+        (self.g_cb / "wiki-sync" / ".git").mkdir()
+        (self.g_cb / "wiki-sync" / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+        res = consolidate_to_hub(self.store, scope="global", dry_run=False)
+        self.assertEqual((self.hub / "global" / "wiki-sync" / ".env").read_text(), "A=1\n")
+        # Repository history is not copied into the Hub, but the backup still has it.
+        self.assertFalse((self.hub / "global" / "wiki-sync" / ".git").exists())
+        self.assertTrue(list((self.cfg_dir / ".backups" / res["backup_bundle_id"]).glob("payload/*/wiki-sync/.git/HEAD")))
+
+        # Copies that differ only in a dotfile are different versions.
+        shutil.copytree(self.hub / "global" / "wiki-sync", self.g_cl / "wiki-sync")
+        (self.g_cl / "wiki-sync" / ".env").write_text("A=2\n", encoding="utf-8")
+        self.assertIn("conflict", toggle_agent_skill(self.store, "global", "wiki-sync", "claude", enable=True))
+
+    def test_16_bundles_and_snapshots_have_separate_quotas(self) -> None:
+        cfg = self.store.load()
+        cfg["max_backups"] = 2
+        self.store.save(cfg)
+        for _ in range(3):
+            create_full_backup_bundle(self.store)
+        for _ in range(3):
+            snap = BackupManager(self.store).create_snapshot("s", [self.g_cb / "wiki-sync"])
+        names = [d.name for d in (self.cfg_dir / ".backups").iterdir()]
+        self.assertEqual(sum(n.startswith("bundle_") for n in names), 2)
+        self.assertEqual(sum(not n.startswith("bundle_") for n in names), 2)
+        self.assertEqual(snap["item_count"], 1)
+
+    def test_17_failed_copy_leaves_the_old_hub_skill_alone(self) -> None:
+        hub_md = _write_skill(self.hub / "global", "wiki-sync", "# Old hub content\n") / "SKILL.md"
+        (self.g_cb / "wiki-sync" / "dangling").symlink_to(self.base / "nowhere")
+        with self.assertRaises(OSError):
+            toggle_agent_skill(
+                self.store, "global", "wiki-sync", "codebuddy", enable=True,
+                source_path=str((self.g_cb / "wiki-sync").resolve()),
+            )
+        self.assertIn("Old hub", hub_md.read_text())
+        self.assertEqual([p.name for p in (self.hub / "global").iterdir()], ["wiki-sync"])
 
 
 if __name__ == "__main__":

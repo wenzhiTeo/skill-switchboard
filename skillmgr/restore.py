@@ -18,7 +18,7 @@ from typing import Any
 
 from .config import ConfigStore
 from .scanner import norm_skill_name, read_skill_entry, scan_all
-from .sync import BackupManager, _ignore_copy_patterns, _safe_remove_entry
+from .sync import BackupManager, _ignore_backup_patterns, _replace_with_copy, _safe_remove_entry
 
 STANDALONE_RESTORE_SCRIPT = '''#!/usr/bin/env python3
 """
@@ -38,17 +38,21 @@ import argparse
 import json
 import os
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 BUNDLE_DIR = Path(__file__).resolve().parent
 MANIFEST = json.loads((BUNDLE_DIR / "bundle_manifest.json").read_text(encoding="utf-8"))
 
 
-def _remove(p: Path) -> None:
-    if p.is_symlink() or p.is_file():
-        p.unlink()
-    elif p.is_dir():
-        shutil.rmtree(p)
+def _match(items: list, target: str) -> list:
+    matched = [it for it in items if target == "all" or it["scope"] == target or it["workspace"] == target]
+    # A single worktree's links point into the Hub: bring back Hub skills that are gone, leave existing ones alone.
+    scopes = {it["scope"] for it in matched}
+    return matched + [
+        it for it in items
+        if it.get("hub") and it not in matched and it["scope"] in scopes and not os.path.lexists(it["original_path"])
+    ]
 
 
 def main() -> int:
@@ -67,22 +71,22 @@ def main() -> int:
             print(f"  [{it['scope']}] ({it['workspace']}:{it['tool']}) {it['kind']} -> {it['original_path']}")
         return 0
 
-    matched = [
-        it for it in items
-        if args.target == "all" or it["scope"] == args.target or it["workspace"] == args.target
-    ]
+    matched = _match(items, args.target)
     if not matched:
         print(f"No matching entries for target '{args.target}'. Run with --list to see targets.")
         return 1
 
     tag = "[APPLIED]" if args.apply else "[DRY-RUN]"
     print(f"{tag} Restoring {len(matched)} item(s) for target='{args.target}':")
-    for it in matched:
+    replaced_dir = BUNDLE_DIR / f"replaced_{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+    for idx, it in enumerate(matched):
         dst = Path(it["original_path"])
         print(f"  - {it['kind']:<8} {dst}")
         if not args.apply:
             continue
-        _remove(dst)
+        if os.path.lexists(dst):
+            replaced_dir.mkdir(exist_ok=True)
+            shutil.move(str(dst), str(replaced_dir / f"{idx}_{dst.name}"))
         if it["kind"] == "absent":
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +97,8 @@ def main() -> int:
         elif it["kind"] == "dir":
             shutil.copytree(BUNDLE_DIR / it["backup_rel"], dst, symlinks=True)
 
+    if replaced_dir.is_dir():
+        print(f"What was there before is kept in {replaced_dir}")
     if not args.apply:
         print("\\nRe-run with --apply to execute.")
     return 0
@@ -101,6 +107,17 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+
+def _match_bundle_items(items: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
+    """Bundle items to restore for `target` (same rule as `_match` in the standalone script)."""
+    matched = [it for it in items if target == "all" or it["scope"] == target or it["workspace"] == target]
+    # A single worktree's links point into the Hub: bring back Hub skills that are gone, leave existing ones alone.
+    scopes = {it["scope"] for it in matched}
+    return matched + [
+        it for it in items
+        if it.get("hub") and it not in matched and it["scope"] in scopes and not os.path.lexists(it["original_path"])
+    ]
 
 
 def _resolve_target_workspaces(scan: dict[str, Any], target: str) -> list[dict[str, Any]]:
@@ -216,9 +233,7 @@ def materialize_target(
         src = Path(op["source_path"])
         dst = Path(op["target_path"])
         if act in ("materialize_dir", "materialize_skill", "materialize_manifest_skill"):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _safe_remove_entry(dst)
-            shutil.copytree(src, dst, symlinks=False, ignore=_ignore_copy_patterns)
+            _replace_with_copy(src, dst)
         if act == "materialize_manifest_skill" and op.get("manifest_path"):
             mfp = op["manifest_path"]
             if mfp not in cleared_manifests:
@@ -247,7 +262,7 @@ def materialize_target(
 
 
 def create_full_backup_bundle(store: ConfigStore, label: str = "full-backup") -> dict[str, Any]:
-    """Create a complete, self-contained physical archive of Global + all Repos/Worktrees,
+    """Create a complete, self-contained physical archive of the Hub + Global + all Repos/Worktrees,
     plus an embedded zero-dependency `restore_here.py` script!
     """
     scan = scan_all(store, include_content=False)
@@ -263,6 +278,27 @@ def create_full_backup_bundle(store: ConfigStore, label: str = "full-backup") ->
     # Also include all tools (including disabled legacy like cursor if present on disk)
     cfg = store.load()
     all_tools = cfg["tools"]
+
+    # The Hub holds the only real copy of every linked skill. One item per skill, so that a restore
+    # leaves Hub skills added after this bundle alone.
+    hub_root = store.hub_dir(cfg)
+    hub_scopes = [("global", hub_root / "global")]
+    if (hub_root / "repos").is_dir():
+        hub_scopes += [(d.name, d) for d in sorted((hub_root / "repos").iterdir()) if d.is_dir()]
+    for scope, hub_scope_dir in hub_scopes:
+        if not hub_scope_dir.is_dir():
+            continue
+        for skill_dir in sorted(hub_scope_dir.iterdir()):
+            if skill_dir.name.startswith(".") or not (skill_dir.is_dir() or skill_dir.is_symlink()):
+                continue
+            item = {"scope": scope, "workspace": "hub", "tool": "hub", "hub": True, "original_path": str(skill_dir)}
+            if skill_dir.is_symlink():
+                items.append({**item, "kind": "symlink", "symlink_target": os.readlink(skill_dir)})
+                continue
+            idx += 1
+            rel = f"payload/{idx}_hub_{scope}_{skill_dir.name}"
+            shutil.copytree(skill_dir, bundle_dir / rel, symlinks=True, ignore=_ignore_backup_patterns)
+            items.append({**item, "kind": "dir", "backup_rel": rel})
 
     for ws in scan["_raw_workspaces"]:
         scope = "global" if ws["id"] == "global" else (ws.get("repo_group") or ws["id"])
@@ -288,7 +324,7 @@ def create_full_backup_bundle(store: ConfigStore, label: str = "full-backup") ->
                 rel = f"payload/{idx}_{ws['id'].replace('/', '_')}_{tid}_skills"
                 dst = bundle_dir / rel
                 # Copy resolving symlinks=True to preserve exact pre-migration state, PLUS if symlinks exist also safe
-                shutil.copytree(sdir, dst, symlinks=True, ignore=_ignore_copy_patterns)
+                shutil.copytree(sdir, dst, symlinks=True, ignore=_ignore_backup_patterns)
                 items.append({
                     "scope": scope,
                     "workspace": ws["id"],
@@ -369,7 +405,10 @@ def restore_from_bundle(
     target: str = "all",
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Restore `target` ('all', 'global', '<repo_group>', or '<workspace_id>') from a full backup bundle."""
+    """Restore `target` ('all', 'global', '<repo_group>', or '<workspace_id>') from a full backup bundle.
+
+    Everything the restore replaces is snapshotted first, so it can be rolled back too.
+    """
     if "/" in bundle_id or "\\" in bundle_id or ".." in bundle_id:
         return {"error": "Invalid bundle ID"}
     bundle_dir = store.backups_dir / bundle_id
@@ -378,10 +417,7 @@ def restore_from_bundle(
         return {"error": f"Backup bundle '{bundle_id}' not found"}
 
     data = json.loads(bmf.read_text(encoding="utf-8"))
-    matched = [
-        it for it in data.get("items", [])
-        if target == "all" or it["scope"] == target or it["workspace"] == target
-    ]
+    matched = _match_bundle_items(data.get("items", []), target)
     if not matched:
         return {"error": f"No items matching target '{target}' in bundle '{bundle_id}'"}
 
@@ -395,6 +431,9 @@ def restore_from_bundle(
             "results": matched,
         }
 
+    snap = BackupManager(store).create_snapshot(
+        f"Before restoring {target} from {bundle_id}", [Path(it["original_path"]) for it in matched]
+    )
     for it in matched:
         dst = Path(it["original_path"])
         _safe_remove_entry(dst)
@@ -414,5 +453,6 @@ def restore_from_bundle(
         "bundle_id": bundle_id,
         "target": target,
         "actionable_count": len(matched),
+        "snapshot_id": snap["id"],
         "results": matched,
     }
