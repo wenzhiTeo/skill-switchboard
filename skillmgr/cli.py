@@ -1,4 +1,4 @@
-"""CLI interface + Web UI launcher for Skill Manager v2."""
+"""CLI interface + Web UI launcher for Skill Switchboard."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from .config import ConfigStore, DEFAULT_PORT
+from .config import ConfigStore, DEFAULT_PORT, open_store
 from .doctor import run_doctor
 from .scanner import get_global_audit_payload, scan_all
 from .server import create_server
@@ -66,7 +66,7 @@ def _cmd_status(store: ConfigStore, args: argparse.Namespace) -> int:
     s = scan["summary"]
     tools = scan["tools"]
     tool_ids = [t["id"] for t in tools]
-    print(f"Skill Manager — Primary tool: {scan['primary_tool']}")
+    print(f"Skill Switchboard — Primary tool: {scan['primary_tool']}")
     print(
         f"Workspaces: {s['total_workspaces']} (Repos: {s['total_repos']}, Worktrees: {s['total_worktrees']}) | "
         f"Skills: {s['total_skills']} (Synced: {s['synced']}, Differs: {s['differs']}, Unique: {s['single']})"
@@ -161,7 +161,7 @@ def _cmd_serve(store: ConfigStore, args: argparse.Namespace) -> int:
         print("WARNING: listening on all interfaces. Anyone on your network can reach the API, and")
         print("         only http://127.0.0.1 / localhost will be accepted as the Host. Prefer --host <your-LAN-IP>.")
         url = f"http://127.0.0.1:{port}"
-    print(f"Skill Manager running at {url}")
+    print(f"Skill Switchboard running at {url}")
     print("Press Ctrl+C to stop.")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -175,8 +175,7 @@ def _cmd_serve(store: ConfigStore, args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="skill_manager.py",
-        description="Multi-Project, Multi-Worktree, Multi-Agent (.codebuddy/.claude/.cursor/.gemini) Skill Manager",
+        description="Multi-Project, Multi-Worktree, Multi-Agent (.codebuddy/.claude/.cursor/.gemini) Skill Switchboard",
     )
     sub = p.add_subparsers(dest="command")
 
@@ -252,7 +251,11 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None, base_dir: Path | str | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    base_dir: Path | str | None = None,
+    checkout_dir: Path | None = None,
+) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Backward compatibility with v1: `python3 skill_manager.py 8787` or no args -> `serve`
     if not argv:
@@ -262,7 +265,7 @@ def main(argv: list[str] | None = None, base_dir: Path | str | None = None) -> i
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    store = ConfigStore(base_dir or Path(__file__).resolve().parent.parent)
+    store = open_store(base_dir, checkout_dir)
 
     cmd = args.command
     if cmd == "serve":

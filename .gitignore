@@ -1,4 +1,4 @@
-# --- Runtime data written by the tool into its own folder (contains real skills, may contain secrets) ---
+# --- Settings and backups older versions kept in this folder, now in ~/.skill-switchboard (may contain secrets) ---
 .backups/
 skill_manager_config.json
 skill_manager_config.json.tmp

@@ -1,4 +1,4 @@
-"""Comprehensive automated tests for Skill Manager v2 (runs in isolated temp dirs)."""
+"""Comprehensive automated tests for Skill Switchboard (runs in isolated temp dirs)."""
 
 from __future__ import annotations
 

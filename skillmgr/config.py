@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 HOME = Path.home()
 DEFAULT_PORT = 8666
 DEFAULT_HUB_DIR = HOME / ".skills"
+# Settings and backups live outside the program folder, so upgrading or uninstalling never deletes them.
+DEFAULT_DATA_DIR = HOME / ".skill-switchboard"
 
 # Built-in agent tool profiles.
 # Active defaults: CodeBuddy, Claude Code, Antigravity (Gemini).
@@ -62,7 +66,7 @@ DEFAULT_TOOLS: dict[str, dict[str, Any]] = {
 
 
 # Common places people keep their repositories; only the ones that exist become default scan roots.
-# Your own roots live in the local, git-ignored `skill_manager_config.json` (add them from Settings).
+# Your own roots live in `~/.skill-switchboard/skill_manager_config.json` (add them from Settings).
 DEFAULT_SCAN_ROOT_CANDIDATES = ("code", "projects", "src", "dev", "workspace", "Developer", "Documents/GitHub")
 
 
@@ -205,3 +209,56 @@ class ConfigStore:
     def get_tool(self, tool_id: str, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
         cfg = cfg or self.load()
         return cfg["tools"].get(tool_id)
+
+
+_CONFIG_FILES = ("skill_manager_config.json", "skill_projects.json", "skill_categories.json")
+
+
+def migrate_checkout_data(checkout_dir: Path, data_dir: Path) -> None:
+    """Copy settings and backups that older versions kept inside the checkout into `data_dir`, once.
+
+    The originals are left alone, and nothing already in `data_dir` is overwritten.
+    """
+    checkout_dir, data_dir = checkout_dir.resolve(), data_dir.resolve()
+    configs = [checkout_dir / name for name in _CONFIG_FILES if (checkout_dir / name).is_file()]
+    old_backups = checkout_dir / ".backups"
+    backups = [d for d in old_backups.iterdir() if d.is_dir()] if old_backups.is_dir() else []
+    if checkout_dir == data_dir or not (configs or backups):
+        return
+
+    # Remember migrated checkouts, so backups pruned later are not copied back in.
+    marker = data_dir / "migrated_from.json"
+    done = json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else []
+    if str(checkout_dir) in done:
+        return
+
+    (data_dir / ".backups").mkdir(parents=True, exist_ok=True)
+    # Copy next to the target, then rename: an interrupted run never leaves a half-copied backup in the list.
+    partial = data_dir / ".migrating"
+    for src in backups:
+        dst = data_dir / ".backups" / src.name
+        if dst.exists():
+            continue
+        shutil.rmtree(partial, ignore_errors=True)
+        shutil.copytree(src, partial, symlinks=True)
+        partial.rename(dst)
+
+    keep_existing = any((data_dir / name).exists() for name in _CONFIG_FILES)
+    if not keep_existing:
+        for src in configs:
+            shutil.copy2(src, data_dir / src.name)
+    marker.write_text(json.dumps([*done, str(checkout_dir)], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # stderr, so that `--json` output stays parseable
+    print(f"Copied backups and settings from {checkout_dir} to {data_dir} (originals kept).", file=sys.stderr)
+    if keep_existing and configs:
+        print(f"Settings already existed in {data_dir}; those in {checkout_dir} were not copied.", file=sys.stderr)
+
+
+def open_store(base_dir: Path | str | None = None, checkout_dir: Path | None = None) -> ConfigStore:
+    """Store in `base_dir`, or in the user data directory (bringing over data from an old checkout first)."""
+    if base_dir:
+        return ConfigStore(base_dir)
+    if checkout_dir:
+        migrate_checkout_data(checkout_dir, DEFAULT_DATA_DIR)
+    return ConfigStore(DEFAULT_DATA_DIR)

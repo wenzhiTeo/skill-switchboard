@@ -116,15 +116,36 @@ The UI is available in English and Chinese.
 
 ## Quick start
 
+With [uv](https://docs.astral.sh/uv/), run it without installing anything first:
+
+```bash
+uvx --from git+https://github.com/wenzhiTeo/skill-switchboard skill-switchboard
+```
+
+This opens the web UI at http://127.0.0.1:8666. To keep the command around, install it with either tool:
+
+```bash
+uv tool install git+https://github.com/wenzhiTeo/skill-switchboard
+pipx install git+https://github.com/wenzhiTeo/skill-switchboard
+```
+
+Then run `skill-switchboard`, and update with `uv tool upgrade skill-switchboard` or `pipx upgrade skill-switchboard`.
+
+Or run it from a checkout, with nothing but Python:
+
 ```bash
 git clone https://github.com/wenzhiTeo/skill-switchboard.git
 cd skill-switchboard
-python3 skill_manager.py            # web UI at http://127.0.0.1:8666
+python3 skill_manager.py
 ```
 
-On first run, open Settings and add the folders where you keep your repositories as scan roots (`~/code`, `~/projects`, `~/src` and a few other common locations are picked up automatically if they exist). Your settings are saved in `skill_manager_config.json` and backups in `.backups/`, both inside this folder and both git-ignored.
+On first run, open Settings and add the folders where you keep your repositories as scan roots (`~/code`, `~/projects`, `~/src` and a few other common locations are picked up automatically if they exist). Your settings and backups are saved in `~/.skill-switchboard/`, however you run it, so upgrading or uninstalling does not touch them.
+
+Older versions kept both inside the checkout. The first time you run `skill_manager.py` or `skill_restore.py` from that checkout, they are copied to `~/.skill-switchboard/`; the originals stay where they are.
 
 ## Fallback and restore
+
+These commands are for a checkout. If you installed the tool, use `skill-switchboard-restore` instead of `python3 skill_restore.py`.
 
 ```bash
 # Turn links back into real directories for one repo (and its worktrees), global, or everything.

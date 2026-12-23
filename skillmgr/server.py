@@ -1,4 +1,4 @@
-"""Local HTTP server + REST API for Skill Manager.
+"""Local HTTP server + REST API for Skill Switchboard.
 
 Security model: the server only listens on loopback by default and only answers requests whose
 Host/Origin point at itself; POST bodies must be JSON. This stops other web pages open in the same
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,15 @@ from .sync import (
 )
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def restore_command() -> str:
+    """Shell command for the restore CLI that works from a checkout as well as from any installed copy."""
+    script = Path(__file__).resolve().parent.parent / "skill_restore.py"
+    if script.is_file():
+        return f'python3 "{script}"'
+    return f'"{sys.executable}" -m skillmgr.restore_cli'
+
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
@@ -153,12 +163,12 @@ class SkillManagerAPI:
         return {
             "snapshots": bm.list_snapshots(),
             "bundles": list_backup_bundles(self.store),
-            "restore_cli": str((self.store.base_dir / "skill_restore.py").resolve()),
+            "restore_cli": restore_command(),
         }
 
     def get_switchboard(self) -> dict[str, Any]:
         sb = build_switchboard(self.store)
-        sb["restore_cli"] = str((self.store.base_dir / "skill_restore.py").resolve())
+        sb["restore_cli"] = restore_command()
         return sb
 
     def post_hub_toggle(self, payload: dict[str, Any]) -> dict[str, Any]:

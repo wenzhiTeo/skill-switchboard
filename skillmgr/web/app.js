@@ -918,7 +918,7 @@ function renderRecoverModalBody(selectedTarget = 'all') {
     ...repo_scopes.map(r => `<option value="${esc(r.id)}" ${selectedTarget === r.id ? 'selected' : ''}>${esc(t('optTargetRepo', { name: r.label }))}</option>`),
   ].join('');
 
-  const cliCmd = `python3 "${restore_cli}" materialize --target ${selectedTarget} --apply`;
+  const cliCmd = `${restore_cli} materialize --target ${selectedTarget} --apply`;
 
   const bundlesHtml = bundles.length ? bundles.map(b => `
     <div class="list-item">

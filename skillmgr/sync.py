@@ -1,4 +1,4 @@
-"""Safe, symlink-aware, snapshot-backed Sync Engine for Skill Manager."""
+"""Safe, symlink-aware, snapshot-backed Sync Engine for Skill Switchboard."""
 
 from __future__ import annotations
 

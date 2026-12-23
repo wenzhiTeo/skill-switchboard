@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "skill-switchboard"
+description = "Local hub and switchboard for AI coding-agent skills"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/wenzhiTeo/skill-switchboard"
+
+[project.scripts]
+skill-switchboard = "skillmgr.cli:main"
+skill-switchboard-restore = "skillmgr.restore_cli:main"
+
+[tool.hatch.version]
+path = "skillmgr/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["skillmgr"]
